@@ -22,6 +22,15 @@ import {
   Send
 } from 'lucide-react';
 import { cn } from '../lib/utils';
+import {
+  AccountingFormState,
+  buildConnectorConfig,
+  connectorTypeLabel,
+  ConnectorType,
+  EMPTY_ACCOUNTING,
+  EMPTY_REST_AUTH,
+  RestAuthFormState
+} from '../lib/connectorForm';
 import { apiFetch, authHeaders, getApiUrl, jsonHeaders } from '../lib/api';
 import { User } from '../types';
 
@@ -82,6 +91,32 @@ const apiErrorMessage = async (response: Response, fallback: string) => {
   }
 };
 
+/**
+ * Doküman indeks durumu etiketleri.
+ * - indexed : parçalandı ve gömme vektörleri üretildi (anlamsal arama açık)
+ * - partial : parçalandı ama gömme yok (kelime aramasıyla çalışır)
+ * - failed  : indekslenemedi
+ */
+function documentIndexLabel(status: unknown): string {
+  if (status === 'indexed' || status === 'ready') return 'Anlamsal Arama Hazır';
+  if (status === 'partial') return 'Kelime Aramasıyla Hazır';
+  if (status === 'failed') return 'İndekslenemedi';
+  return 'İndeksleniyor';
+}
+
+function documentIndexTone(status: unknown, isDark: boolean): string {
+  if (status === 'indexed' || status === 'ready') {
+    return isDark ? 'bg-emerald-500/10 text-emerald-400' : 'bg-emerald-50 text-emerald-600';
+  }
+  if (status === 'partial') {
+    return isDark ? 'bg-sky-500/10 text-sky-400' : 'bg-sky-50 text-sky-600';
+  }
+  if (status === 'failed') {
+    return isDark ? 'bg-rose-500/10 text-rose-400' : 'bg-rose-50 text-rose-600';
+  }
+  return 'bg-amber-500/10 text-amber-400';
+}
+
 export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
   const [activeTab, setActiveTab] = useState<'connectors' | 'etl' | 'rag' | 'rbac' | 'notifications' | 'governance' | 'audit'>('connectors');
   const [isDark, setIsDark] = useState(true);
@@ -94,7 +129,10 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
   const [expandedConnectionId, setExpandedConnectionId] = useState<number | null>(null);
   const [syncRuns, setSyncRuns] = useState<Record<number, ConnectorSyncRun[]>>({});
   const [newConnName, setNewConnName] = useState('');
-  const [newConnType, setNewConnType] = useState<'api' | 'postgresql'>('api');
+  const [newConnType, setNewConnType] = useState<ConnectorType>('api');
+  const [newRestAuth, setNewRestAuth] = useState<RestAuthFormState>(EMPTY_REST_AUTH);
+  const [newAccounting, setNewAccounting] = useState<AccountingFormState>(EMPTY_ACCOUNTING);
+  const [accountingProfiles, setAccountingProfiles] = useState<Array<{ key: string; label: string }>>([]);
   const [newConnUrl, setNewConnUrl] = useState('');
   const [newSqlConfig, setNewSqlConfig] = useState({
     host: '', port: '5432', database: '', username: '', password: '',
@@ -178,6 +216,26 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
     void fetchData();
   }, [fetchData]);
 
+  // Muhasebe şablonları, bağlantıyı muhasebe kaynağı olarak işaretleyen
+  // kullanıcıya listelenir; ayrı bir ekrana gitmesi gerekmez.
+  useEffect(() => {
+    (async () => {
+      try {
+        const response = await apiFetch(getApiUrl('/api/accounting/profiles'), { headers: authHeaders() });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (Array.isArray(data.profiles)) {
+          setAccountingProfiles(data.profiles.map((profile: { key: string; label: string }) => ({
+            key: profile.key,
+            label: profile.label
+          })));
+        }
+      } catch {
+        // Şablon listesi alınamazsa bağlama yine kurulabilir; sunucu şablonu kendi bulur.
+      }
+    })();
+  }, []);
+
   // RBAC permissions helper
   const isViewer = user.role.toLowerCase() === 'viewer';
   const isAdmin = user.role.toLowerCase() === 'admin';
@@ -192,25 +250,20 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
     setIsTestingConn(true);
     setConnMessage(null);
 
-    let config: Record<string, unknown>;
-    if (newConnType === 'api') {
-      let normalizedUrl: string;
-      try {
-        normalizedUrl = new URL(newConnUrl).toString();
-      } catch {
-        setConnMessage({ type: 'error', text: 'Geçerli bir HTTPS REST API adresi girin.' });
-        setIsTestingConn(false);
-        return;
-      }
-      if (!normalizedUrl.startsWith('https://')) {
-        setConnMessage({ type: 'error', text: 'REST API bağlantısı HTTPS kullanmalıdır.' });
-        setIsTestingConn(false);
-        return;
-      }
-      config = { url: normalizedUrl, method: 'GET' };
-    } else {
-      config = { ...newSqlConfig, port: Number(newSqlConfig.port) };
+    // Yapılandırma kurma ve doğrulama saf yardımcıda (lib/connectorForm):
+    // burada yalnızca sonucu gösteriyoruz.
+    const built = buildConnectorConfig(newConnType, {
+      url: newConnUrl,
+      sql: newSqlConfig,
+      restAuth: newRestAuth,
+      accounting: newAccounting
+    });
+    if (!built.ok) {
+      setConnMessage({ type: 'error', text: built.error });
+      setIsTestingConn(false);
+      return;
     }
+    const config = built.config;
 
     try {
       const res = await apiFetch(getApiUrl('/api/enterprise/connections'), {
@@ -223,7 +276,10 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
       setNewConnName('');
       setNewConnUrl('');
       setNewSqlConfig((current) => ({ ...current, host: '', database: '', username: '', password: '' }));
-      setConnMessage({ type: 'success', text: `${newConnType === 'postgresql' ? 'PostgreSQL' : 'REST API'} bağlantısı başarıyla kaydedildi.` });
+      // Sırlar formda asılı kalmasın diye kimlik alanları temizlenir.
+      setNewRestAuth(EMPTY_REST_AUTH);
+      setNewAccounting(EMPTY_ACCOUNTING);
+      setConnMessage({ type: 'success', text: `${connectorTypeLabel(newConnType)} bağlantısı başarıyla kaydedildi.` });
       await fetchData();
     } catch (err: any) {
       setConnMessage({ type: 'error', text: err.message });
@@ -500,8 +556,8 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
   // Tabs layout navigation items
   const tabs = [
     { id: 'connectors', label: 'Veri Bağlantıları', icon: Database },
-    { id: 'etl', label: 'ETL İş Akışı', icon: GitBranch },
-    { id: 'rag', label: 'RAG & PDF Havuzu', icon: FileText },
+    { id: 'etl', label: 'Veri Temizleme', icon: GitBranch },
+    { id: 'rag', label: 'Belge Arşivi', icon: FileText },
     { id: 'rbac', label: 'Rol ve Yetkiler', icon: Users },
     { id: 'notifications', label: 'Bildirim Kanalları', icon: Bell },
     { id: 'governance', label: 'Veri Yönetişimi', icon: Shield },
@@ -518,7 +574,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
             Kurumsal Yönetim
           </h1>
           <p className={cn("text-xs mt-1", isDark ? "text-white/50" : "text-slate-500")}>
-            SaaS ölçekli veri konnektörlerini, RAG altyapısını, RBAC rollerini ve sistem denetim kayıtlarını yönetin.
+            Dış sistem bağlantılarınızı, belge arşivinizi, kimin neyi yapabileceğini ve işlem geçmişini buradan yönetin.
           </p>
         </div>
 
@@ -575,7 +631,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                 
                 <form onSubmit={handleCreateConnection} className="space-y-4">
                   <div className="flex gap-2" role="group" aria-label="Konnektör tipi">
-                    {(['api', 'postgresql'] as const).map((type) => (
+                    {(['api', 'rest_auth', 'postgresql'] as const).map((type) => (
                       <button
                         key={type}
                         type="button"
@@ -587,7 +643,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                             : (isDark ? "bg-white/5 text-white/60" : "bg-slate-100 text-slate-500")
                         )}
                       >
-                        {type === 'api' ? 'REST API' : 'PostgreSQL'}
+                        {connectorTypeLabel(type)}
                       </button>
                     ))}
                   </div>
@@ -622,6 +678,83 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                     </div>}
                   </div>
 
+                  {newConnType === 'rest_auth' && (
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                      <input
+                        required
+                        value={newRestAuth.url}
+                        onChange={(event) => setNewRestAuth((current) => ({ ...current, url: event.target.value }))}
+                        className={cn("md:col-span-2 rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")}
+                        placeholder="https://api.parasut.com/v4/1234/sales_invoices"
+                      />
+
+                      <select
+                        value={newRestAuth.authType}
+                        onChange={(event) => setNewRestAuth((current) => ({ ...current, authType: event.target.value as RestAuthFormState['authType'] }))}
+                        className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")}
+                      >
+                        <option value="bearer">Bearer token</option>
+                        <option value="header">Özel başlık (API key)</option>
+                        <option value="basic">Kullanıcı adı / parola</option>
+                        <option value="oauth2_client_credentials">OAuth2 (client credentials)</option>
+                        <option value="none">Kimlik doğrulama yok</option>
+                      </select>
+
+                      <input
+                        value={newRestAuth.dataPath}
+                        onChange={(event) => setNewRestAuth((current) => ({ ...current, dataPath: event.target.value }))}
+                        className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")}
+                        placeholder="Kayıt listesinin yolu (ör. data)"
+                      />
+
+                      {newRestAuth.authType === 'bearer' && (
+                        <input required type="password" autoComplete="new-password" value={newRestAuth.token} onChange={(event) => setNewRestAuth((current) => ({ ...current, token: event.target.value }))} className={cn("md:col-span-2 rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Erişim anahtarı (token)" />
+                      )}
+
+                      {newRestAuth.authType === 'header' && (
+                        <>
+                          <input required value={newRestAuth.headerName} onChange={(event) => setNewRestAuth((current) => ({ ...current, headerName: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Başlık adı (X-Api-Key)" />
+                          <input required type="password" autoComplete="new-password" value={newRestAuth.token} onChange={(event) => setNewRestAuth((current) => ({ ...current, token: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Başlık değeri" />
+                        </>
+                      )}
+
+                      {newRestAuth.authType === 'basic' && (
+                        <>
+                          <input required value={newRestAuth.username} onChange={(event) => setNewRestAuth((current) => ({ ...current, username: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Kullanıcı adı" />
+                          <input required type="password" autoComplete="new-password" value={newRestAuth.password} onChange={(event) => setNewRestAuth((current) => ({ ...current, password: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Parola" />
+                        </>
+                      )}
+
+                      {newRestAuth.authType === 'oauth2_client_credentials' && (
+                        <>
+                          <input required value={newRestAuth.tokenUrl} onChange={(event) => setNewRestAuth((current) => ({ ...current, tokenUrl: event.target.value }))} className={cn("md:col-span-2 rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Token adresi (https://.../oauth/token)" />
+                          <input required value={newRestAuth.clientId} onChange={(event) => setNewRestAuth((current) => ({ ...current, clientId: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Client ID" />
+                          <input required type="password" autoComplete="new-password" value={newRestAuth.clientSecret} onChange={(event) => setNewRestAuth((current) => ({ ...current, clientSecret: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Client secret" />
+                          <input value={newRestAuth.scope} onChange={(event) => setNewRestAuth((current) => ({ ...current, scope: event.target.value }))} className={cn("md:col-span-2 rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Kapsam (scope) — opsiyonel" />
+                        </>
+                      )}
+
+                      <select
+                        value={newRestAuth.paginationMode}
+                        onChange={(event) => setNewRestAuth((current) => ({ ...current, paginationMode: event.target.value as RestAuthFormState['paginationMode'] }))}
+                        className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")}
+                      >
+                        <option value="page">Sayfa numarasıyla sayfalama</option>
+                        <option value="offset">Kaydırma (offset) ile sayfalama</option>
+                        <option value="cursor">İmleç (cursor) ile sayfalama</option>
+                        <option value="none">Sayfalama yok</option>
+                      </select>
+
+                      {newRestAuth.paginationMode !== 'none' && (
+                        <input inputMode="numeric" value={newRestAuth.pageSize} onChange={(event) => setNewRestAuth((current) => ({ ...current, pageSize: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Sayfa boyutu (100)" />
+                      )}
+
+                      <p className="md:col-span-2 text-[10px] opacity-55">
+                        Kimlik bilgileri şifrelenerek saklanır ve hiçbir yanıtta geri dönmez. Hedef adres sunucudaki REST izin listesinde bulunmalıdır; özel ağ adreslerine bağlantı kurulmaz.
+                      </p>
+                    </div>
+                  )}
+
                   {newConnType === 'postgresql' && (
                     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                       <input required value={newSqlConfig.host} onChange={(event) => setNewSqlConfig((current) => ({ ...current, host: event.target.value }))} className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-slate-50")} placeholder="Veritabanı hostu" />
@@ -637,6 +770,52 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                       <p className="md:col-span-2 text-[10px] opacity-55">Yalnızca salt-okunur SELECT sorguları çalışır. Host ayrıca sunucudaki SQL izin listesinde bulunmalıdır.</p>
                     </div>
                   )}
+
+                  {/* Muhasebe bağlaması — her konnektör tipinde geçerli */}
+                  <div className={cn(
+                    "rounded-xl border p-3",
+                    isDark ? "border-white/10 bg-white/[0.03]" : "border-slate-200 bg-slate-50"
+                  )}>
+                    <label className="flex items-center gap-2 text-xs font-bold">
+                      <input
+                        type="checkbox"
+                        checked={newAccounting.enabled}
+                        onChange={(event) => setNewAccounting((current) => ({ ...current, enabled: event.target.checked }))}
+                        className="h-4 w-4"
+                      />
+                      Bu bir muhasebe kaynağı
+                    </label>
+                    <p className="mt-1 text-[10px] opacity-60">
+                      İşaretlerseniz her veri yenilemesinde kayıtlar otomatik olarak muhasebe biçimine çevrilir; ayrıca "Muhasebe Aktar" ekranına gitmeniz gerekmez.
+                    </p>
+
+                    {newAccounting.enabled && (
+                      <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                        <select
+                          value={newAccounting.profileKey}
+                          onChange={(event) => setNewAccounting((current) => ({ ...current, profileKey: event.target.value }))}
+                          className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-white")}
+                        >
+                          <option value="">Şablonu otomatik bul</option>
+                          {accountingProfiles.map((profile) => (
+                            <option key={profile.key} value={profile.key}>{profile.label}</option>
+                          ))}
+                        </select>
+                        <select
+                          value={newAccounting.defaultDocumentType}
+                          onChange={(event) => setNewAccounting((current) => ({ ...current, defaultDocumentType: event.target.value }))}
+                          className={cn("rounded-xl border px-4 py-3 text-xs", isDark ? "border-white/10 bg-[#1A1A1A] text-white" : "border-slate-200 bg-white")}
+                        >
+                          <option value="">Belge türü: kolondan</option>
+                          <option value="sales_invoice">Tümü: Satış faturası</option>
+                          <option value="purchase_invoice">Tümü: Alış faturası</option>
+                          <option value="expense">Tümü: Gider</option>
+                          <option value="payment_in">Tümü: Tahsilat</option>
+                          <option value="payment_out">Tümü: Ödeme</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
 
                   {connMessage && (
                     <div className={cn(
@@ -662,7 +841,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                     )}
                   >
                     <Plus className="w-4 h-4" />
-                    {isTestingConn ? 'Kaydediliyor...' : `${newConnType === 'postgresql' ? 'PostgreSQL' : 'REST'} Bağlantısını Kaydet`}
+                    {isTestingConn ? 'Kaydediliyor...' : `${connectorTypeLabel(newConnType)} Bağlantısını Kaydet`}
                   </button>
                 </form>
               </div>
@@ -687,7 +866,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                               "px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider",
                               isDark ? "bg-sky-500/10 text-sky-400" : "bg-sky-50 text-sky-600"
                             )}>
-                              {conn.type === 'postgresql' ? 'PostgreSQL' : 'REST API'}
+                              {connectorTypeLabel(conn.type as ConnectorType)}
                             </span>
                             <span className="text-[10px] opacity-40">ID: {conn.id}</span>
                           </div>
@@ -696,7 +875,9 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                           <p className="text-[10px] opacity-50 mt-1 truncate">
                             {conn.type === 'postgresql'
                               ? `Sunucu: ${String(cfg.host || '—')}:${String(cfg.port || 5432)} / ${String(cfg.database || '—')}`
-                              : `Endpoint: ${String(cfg.url || 'Yapılandırma kullanılamıyor')}`}
+                              : conn.type === 'rest_auth'
+                                ? `Endpoint: ${String(cfg.url || '—')} · Kimlik: ${String(cfg.authType || '—')}`
+                                : `Endpoint: ${String(cfg.url || 'Yapılandırma kullanılamıyor')}`}
                           </p>
 
                           <div className={cn(
@@ -865,7 +1046,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                   
                   <div className="space-y-2">
                     {[
-                      { id: 'imputation', label: 'Eksik Veri Tamamlama (Median Imputation)', desc: 'Boş değerleri medyan ile doldurur.' },
+                      { id: 'imputation', label: 'Eksik Değerleri Tamamla', desc: 'Boş hücreleri, o kolonun ortanca değeriyle doldurur.' },
                       { id: 'type_sync', label: 'Veri Tipi Senkronizasyonu (Schema Mapping)', desc: 'Sayısal ve tarihsel kolonları standartlaştırır.' },
                       { id: 'anomaly_clean', label: 'Aykırı Değer Temizliği (Anomaly Removal)', desc: 'Aşırı yüksek veya alçak uç değerleri budar.' },
                       { id: 'dataset_merge', label: 'Çoklu Kaynak Birleştirme (Join/Merge)', desc: 'Aktif datasetleri tek şemada birleştirir.' }
@@ -1030,12 +1211,20 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                             <td className="py-4 px-6">
                               <span className={cn(
                                 "px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider",
-                                doc.status === 'indexed' || doc.status === 'ready'
-                                  ? (isDark ? "bg-emerald-500/10 text-emerald-400" : "bg-emerald-50 text-emerald-600")
-                                  : "bg-amber-500/10 text-amber-400"
+                                documentIndexTone(doc.status, isDark)
                               )}>
-                                {doc.status === 'indexed' || doc.status === 'ready' ? 'Aramaya Hazır' : 'İşleniyor'}
+                                {documentIndexLabel(doc.status)}
                               </span>
+                              {doc.status === 'partial' && (
+                                <p className="mt-1 text-[10px] opacity-60">
+                                  Anlamsal arama kapalı; kelime aramasıyla çalışıyor.
+                                </p>
+                              )}
+                              {doc.index_error && (
+                                <p className="mt-1 max-w-[280px] text-[10px] text-rose-400" title={doc.index_error}>
+                                  {String(doc.index_error).slice(0, 90)}
+                                </p>
+                              )}
                             </td>
                             <td className="py-4 px-6 opacity-60">
                               {new Date(doc.created_at).toLocaleDateString('tr-TR')}
@@ -1057,7 +1246,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                         {documents.length === 0 && (
                           <tr>
                             <td colSpan={5} className="py-8 text-center opacity-40">
-                              Kayıtlı RAG dokümanı bulunamadı.
+                              Henüz belge yüklenmemiş.
                             </td>
                           </tr>
                         )}

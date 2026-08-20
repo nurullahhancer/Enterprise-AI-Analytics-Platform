@@ -5,6 +5,7 @@ import Sidebar from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import DataImport from './views/DataImport';
 import AIChat from './views/AIChat';
+import AccountingImport from './views/AccountingImport';
 import Settings from './views/Settings';
 import EnterpriseSuite from './views/EnterpriseSuite';
 import SaaSManagement, { SaaSOrganization } from './views/SaaSManagement';
@@ -22,6 +23,7 @@ import {
   Menu,
   Activity,
   Building2,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { cn } from './lib/utils';
 
@@ -42,6 +44,7 @@ export default function App() {
   const [currentView, setCurrentView] = useState<ViewState>('import'); // Default to import so user uploads data first
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>(createInitialChat);
+  const [pendingAiPrompt, setPendingAiPrompt] = useState<string | null>(null);
   const mainContentRef = useRef<HTMLDivElement>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     return (localStorage.getItem('reai_theme') as 'light' | 'dark') || 'dark';
@@ -212,12 +215,32 @@ export default function App() {
             onOpenEnterprise={() => setCurrentView('enterprise')}
           />
         );
+      case 'accounting':
+        return <AccountingImport onImported={() => setCurrentView('dashboard')} />;
       case 'dashboard':
         return <Dashboard />;
       case 'decisions':
-        return <DecisionCenter user={user} />;
+        return (
+          <DecisionCenter
+            user={user}
+            onNavigate={(view) => setCurrentView(view as ViewState)}
+            onAskAi={(prompt) => {
+              setPendingAiPrompt(prompt);
+              setCurrentView('chat');
+            }}
+          />
+        );
       case 'chat':
-        return <AIChat messages={chatMessages} setMessages={setChatMessages} onOpenBilling={() => setCurrentView('billing')} canManageBilling={activeMembership?.role === 'admin'} />;
+        return (
+          <AIChat
+            messages={chatMessages}
+            setMessages={setChatMessages}
+            onOpenBilling={() => setCurrentView('billing')}
+            canManageBilling={activeMembership?.role === 'admin'}
+            pendingPrompt={pendingAiPrompt}
+            onClearPendingPrompt={() => setPendingAiPrompt(null)}
+          />
+        );
       case 'enterprise':
         return <EnterpriseSuite user={user} onUserUpdate={setUser} />;
       case 'team':
@@ -263,6 +286,7 @@ export default function App() {
 
   const mainTabs = [
     { id: 'import' as ViewState, label: 'Verilerim', mobileLabel: 'Veriler', icon: Upload },
+    { id: 'accounting' as ViewState, label: 'Muhasebe Aktar', mobileLabel: 'Muhasebe', icon: FileSpreadsheet },
     { id: 'dashboard' as ViewState, label: 'Sonuçlar ve Grafikler', mobileLabel: 'Sonuçlar', icon: LayoutDashboard },
     { id: 'decisions' as ViewState, label: 'Hedefler ve Uyarılar', mobileLabel: 'Hedefler', icon: Gauge },
     { id: 'chat' as ViewState, label: 'Asistana Sor', mobileLabel: 'Asistan', icon: MessageSquare },

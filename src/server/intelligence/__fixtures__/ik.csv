@@ -1,0 +1,36 @@
+personel_id,departman,maas,ise_giris,devamsizlik_gun
+PER-001,Yazilim Gelistirme,75000,2021-03-15,2
+PER-002,Pazarlama ve Satis,48000,2022-06-01,5
+PER-003,Insan Kaynaklari,52000,2020-01-10,1
+PER-004,Finans ve Muhasebe,58000,2019-11-20,0
+PER-005,Yazilim Gelistirme,82000,2020-08-15,3
+PER-006,Musteri Hizmetleri,38000,2023-02-01,7
+PER-007,Lojistik ve Depo,42000,2022-09-15,4
+PER-008,Urun Yonetimi,68000,2021-05-10,2
+PER-009,Yazilim Gelistirme,71000,2022-01-15,1
+PER-010,Pazarlama ve Satis,45000,2023-04-01,6
+PER-011,Finans ve Muhasebe,62000,2018-04-12,0
+PER-012,Insan Kaynaklari,49000,2022-11-01,3
+PER-013,Musteri Hizmetleri,39000,2023-07-15,8
+PER-014,Yazilim Gelistirme,90000,2019-02-01,1
+PER-015,Lojistik ve Depo,44000,2021-10-05,5
+PER-016,Pazarlama ve Satis,51000,2021-08-20,2
+PER-017,Urun Yonetimi,72000,2020-09-01,1
+PER-018,Yazilim Gelistirme,77000,2022-03-10,4
+PER-019,Musteri Hizmetleri,40000,2023-01-15,6
+PER-020,Finans ve Muhasebe,56000,2021-12-01,1
+PER-021,Lojistik ve Depo,43000,2022-04-10,3
+PER-022,Insan Kaynaklari,55000,2019-06-15,2
+PER-023,Yazilim Gelistirme,85000,2020-11-01,0
+PER-024,Pazarlama ve Satis,47000,2023-03-20,5
+PER-025,Urun Yonetimi,65000,2022-08-01,2
+PER-026,Musteri Hizmetleri,37500,2023-09-01,9
+PER-027,Yazilim Gelistirme,73000,2021-07-01,3
+PER-028,Finans ve Muhasebe,64000,2017-08-15,0
+PER-029,Lojistik ve Depo,41500,2023-05-10,4
+PER-030,Pazarlama ve Satis,53000,2020-10-01,1
+PER-031,Insan Kaynaklari,50000,2022-02-15,2
+PER-032,Yazilim Gelistirme,95000,2018-01-10,1
+PER-033,Urun Yonetimi,70000,2021-11-15,3
+PER-034,Musteri Hizmetleri,41000,2022-12-01,5
+PER-035,Finans ve Muhasebe,59000,2020-04-20,1

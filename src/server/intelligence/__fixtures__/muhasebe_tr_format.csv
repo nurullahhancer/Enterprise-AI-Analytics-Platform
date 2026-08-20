@@ -1,0 +1,7 @@
+belge_tarihi,tahsilat_tarihi,fatura_no,matrah,kdv_tutari,net_tutar,maliyet,gider_turu,cari_hesap
+05.01.2026,12.01.2026,FTR-001,"10.000,00","2.000,00","12.000,00","6.500,50",Değişken,ABC Teknoloji Ltd
+09.01.2026,20.01.2026,FTR-002,"7.500,25","1.500,05","9.000,30","4.100,75",Değişken,XYZ Lojistik AS
+15.01.2026,15.02.2026,FTR-003,"12.400,00","2.480,00","14.880,00","3.000,00",Sabit,Kuzey Danismanlik
+02.02.2026,10.02.2026,FTR-004,"9.900,90","1.980,18","11.881,08","5.250,40",Değişken,Mega Gida A.S.
+14.02.2026,28.02.2026,FTR-005,"4.250,75","850,15","5.100,90","3.000,00",Sabit,Atlas Bilisim
+20.02.2026,05.03.2026,FTR-006,"-1.200,00","-240,00","-1.440,00","-800,00",Değişken,ABC Teknoloji Ltd

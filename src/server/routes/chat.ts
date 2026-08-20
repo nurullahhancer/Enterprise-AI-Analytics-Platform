@@ -1,19 +1,24 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from '../index';
 import { getCombinedUserDataset } from '../datasets/combined';
-import { getDocumentsForSearch } from '../../lib/db';
+import { buildContextBlock, NO_MATCHING_SOURCE, retrieveRelevantChunks, toSourceReferences } from '../rag/retriever';
 import { cleanAssistantAnswer, SYSTEM_PROMPT, sanitizeQuery } from '../../lib/prompts';
 import logger from '../../lib/logger';
-import { AiProviderError, generateAiResponse, generateAiResponseStream, getAiConfiguration } from '../ai/provider';
+import { AiProviderError, generateAiResponse, generateAiResponseStream } from '../ai/provider';
+import { aiUnavailableResponse, checkAiAvailability } from '../ai/availability';
 import { consumeUsage, PlanQuotaError, recordAiProviderUsage, refundUsage } from '../../lib/saasDb';
 import { recordAiMetrics } from '../../lib/metrics';
 import { consumeAiRateLimit } from '../ai/quota';
 import { buildDataProfile, buildDatasetSummary } from '../ml/pipeline';
 import { getLatestAnalysisRun } from '../../lib/analysisDb';
+import { getDatasetIntelligence } from '../../lib/datasetIntelligenceDb';
+import { runSpecializedAnalysis } from '../intelligence/specialized';
+import { executeDataQuery } from '../ai/dataTools';
 import {
   createChatSession,
   deleteChatSession,
   getChatSession,
+  getRecentMessages,
   listChatSessions,
   saveChatMessage
 } from '../../lib/chatDb';
@@ -33,28 +38,23 @@ async function recordProviderUsage(req: AuthenticatedRequest, response: Awaited<
   }).catch((error) => logger.error('AI sağlayıcı kullanım kaydı yazılamadı.', { error }));
 }
 
-function relevantDocumentContext(documents: any[], question: string): string {
-  const maxChars = Math.min(Number(process.env.MAX_RAG_CONTEXT_CHARS || 40_000), 100_000);
-  const terms = new Set(
-    question.toLocaleLowerCase('tr-TR').split(/[^\p{L}\p{N}]+/u).filter((term) => term.length >= 3)
-  );
-  const chunks = documents.flatMap((document) => {
-    const content = String(document.content || '');
-    return Array.from({ length: Math.ceil(content.length / 1_000) }, (_, index) => {
-      const text = content.slice(index * 1_000, (index + 1) * 1_000);
-      const lower = text.toLocaleLowerCase('tr-TR');
-      const score = [...terms].reduce((total, term) => total + (lower.includes(term) ? 1 : 0), 0);
-      return { filename: String(document.filename || 'belge'), text, score, index };
-    });
-  });
-
-  const selected = chunks
-    .filter((chunk) => chunk.score > 0)
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-    .slice(0, 8)
-    .map((chunk) => `[KAYNAK:${chunk.filename}:PARCA-${chunk.index + 1}]\n${chunk.text}`)
-    .join('\n\n');
-  return selected.slice(0, maxChars) || 'SORUYLA_ESLESEN_KAYNAK_YOK';
+/**
+ * Eski kelime sayımı tabanlı bağlam seçicinin yerini `server/rag/retriever`
+ * aldı: parçalar artık kalıcı olarak saklanıyor, gömme vektörleriyle anlamsal
+ * olarak aranıyor ve kelime skoruyla birleştiriliyor.
+ *
+ * Gömme yapılandırılmamışsa retriever kendiliğinden kelime moduna düşer, yani
+ * bu yol AI anahtarı olmadan da çalışmaya devam eder.
+ */
+async function documentContextFor(organizationId: string, question: string) {
+  const retrieval = await retrieveRelevantChunks(organizationId, question);
+  return {
+    block: buildContextBlock(retrieval.chunks),
+    sources: toSourceReferences(retrieval.chunks),
+    mode: retrieval.mode,
+    candidateCount: retrieval.candidateCount,
+    degradedReason: retrieval.degradedReason
+  };
 }
 
 function conversationContext(history: unknown): string {
@@ -68,6 +68,19 @@ function conversationContext(history: unknown): string {
 }
 
 // --- Chat Session Endpoints ---
+/**
+ * Asistanın çalışıp çalışmadığı. Ekran açılışta bunu sorar ve durumu **yazmadan
+ * önce** gösterir; kullanıcı boş bir kutuya soru yazıp hata almasın diye.
+ */
+router.get('/availability', (_req: AuthenticatedRequest, res: Response) => {
+  const availability = checkAiAvailability();
+  res.json({
+    available: availability.available,
+    reason: availability.reason,
+    message: availability.message
+  });
+});
+
 router.get('/sessions', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
     const organizationId = req.organization!.organization_id;
@@ -130,15 +143,15 @@ router.post('/', async (req: AuthenticatedRequest, res: Response, next: NextFunc
     await refundUsage(reserved.organizationId, 'ai_requests', 1, reserved.email).catch((error) => logger.warn('Başarısız AI isteği kullanım hakkı iade edilemedi.', { error }));
   };
   try {
-    const { message, mode, stream, history, sessionId } = req.body;
+    const { message, mode, stream, sessionId } = req.body;
     if (typeof message !== 'string' || !message.trim() || message.length > 4_000)
       return res.status(400).json({ error: { code: 'INVALID_MESSAGE', message: 'Mesaj 1-4000 karakter arasında olmalıdır.' } });
 
-    const aiConfig = getAiConfiguration();
-    if (!aiConfig.configured)
-      return res.status(503).json({ error: { code: 'AI_NOT_CONFIGURED', message: 'AI özelliği için servis anahtarı henüz yapılandırılmadı.' } });
-    if (process.env.ALLOW_EXTERNAL_AI_DATA !== 'true')
-      return res.status(403).json({ error: { code: 'AI_DATA_SHARING_DISABLED', message: 'Müşteri verisinin harici AI servisine gönderimi yönetici tarafından kapalıdır.' } });
+    const availability = checkAiAvailability();
+    if (!availability.available) {
+      const { status, body } = aiUnavailableResponse(availability);
+      return res.status(status).json(body);
+    }
 
     const email = req.user!.email;
     const organizationId = req.organization!.organization_id;
@@ -157,20 +170,31 @@ router.post('/', async (req: AuthenticatedRequest, res: Response, next: NextFunc
       activeSessionId = newSession.id;
     }
 
-    // Save user message to database
+    // Retrieve previous conversation history from DB before saving current message
+    const previousMessages = await getRecentMessages(organizationId, email, activeSessionId, 10);
+    const recentConversation = conversationContext(previousMessages);
+
+    // Save current user message to database
     await saveChatMessage(organizationId, email, activeSessionId, 'user', message.trim());
 
     const isRag = mode === 'rag';
-    const recentConversation = conversationContext(history);
     const currentQuestion = sanitizeQuery(message);
     const allowDialogueFormat = /soru\s*[-–/]?\s*cevap|sss|faq|diyalog|röportaj/i.test(currentQuestion);
     
     let prompt = '';
+    let sources: ReturnType<typeof toSourceReferences> = [];
 
     if (isRag) {
-      const documents = await getDocumentsForSearch(organizationId);
-      const docContext = relevantDocumentContext(documents, message);
-        
+      const context = await documentContextFor(organizationId, message);
+      const docContext = context.block;
+      sources = context.sources;
+      logger.info('RAG bağlamı hazırlandı.', {
+        mode: context.mode,
+        selected: sources.length,
+        candidates: context.candidateCount,
+        degraded: context.degradedReason ? true : undefined
+      });
+
       prompt = `Sen ReAi Kurumsal Doküman Asistanısın.
 
 [BİRİNCİL ÖNCELİK: KULLANICININ YAZDIĞI MESAJ VE SORU]
@@ -184,7 +208,7 @@ ${recentConversation ? `<konusma_baglami kullanım="yalnızca referans; cevapta 
 ${docContext}
 </kaynaklar>
 
-Yalnızca kaynaklarda açıkça bulunan bilgileri kullan. Her önemli iddianın sonunda ilgili [KAYNAK:...:PARCA-N] etiketini aynen belirt. SORUYLA_ESLESEN_KAYNAK_YOK yazıyorsa cevabın bulunamadığını açıkça söyle. İlk cümlede doğrudan kullanıcının sorusunun cevabına başla.`;
+Yalnızca kaynaklarda açıkça bulunan bilgileri kullan. Her önemli iddianın sonunda ilgili kaynağın kısa etiketini köşeli parantez içinde aynen belirt: [K1], [K2] gibi. Etiketi kendin uydurma; yalnızca yukarıda verilen etiketleri kullan. ${NO_MATCHING_SOURCE} yazıyorsa cevabın belgelerde bulunamadığını açıkça söyle ve tahmin yürütme. İlk cümlede doğrudan kullanıcının sorusunun cevabına başla.`;
     } else {
       const dataset = await getCombinedUserDataset(organizationId);
       let context = 'Henuz veri seti yuklenmedi.';
@@ -236,6 +260,8 @@ Yalnızca kaynaklarda açıkça bulunan bilgileri kullan. Her önemli iddianın 
             totalCost: summary.totalCost,
             grossMarginPercent: summary.grossMargin,
             riskLossPercent: summary.churnRate,
+            churnRatePercent: summary.churnRate,
+            returnRatePercent: summary.returnRate,
             groupBreakdown: [...summary.chartData].sort((left, right) => right.ciro - left.ciro).slice(0, 50)
           },
           latestValidatedAnalysis: latestRun ? {
@@ -250,7 +276,15 @@ Yalnızca kaynaklarda açıkça bulunan bilgileri kullan. Her önemli iddianın 
               groups: Array.isArray(latestResult.segments.data) ? latestResult.segments.data.slice(0, 10) : []
             } : null,
             warnings: latestResult?.warnings || []
-          } : null
+          } : null,
+          specializedDomainAnalysis: await (async () => {
+            let intel = null;
+            if (dataset.datasetIds && dataset.datasetIds.length > 0) {
+              intel = await getDatasetIntelligence(organizationId, String(dataset.datasetIds[0]));
+            }
+            const primaryType = intel?.classification.primaryType || 'generic_tabular';
+            return runSpecializedAnalysis(dataset.file_content, primaryType);
+          })()
         };
         context = JSON.stringify(evidence);
       }
@@ -301,6 +335,9 @@ ${context}
           durationMs: Date.now() - t0
         });
 
+        // Alıntı listesi cevaptan sonra ayrı bir olay olarak gönderilir;
+        // istemci bunu tıklanabilir kaynak rozetlerine çevirir.
+        if (isRag) res.write(`data: ${JSON.stringify({ sources, sessionId: activeSessionId })}\n\n`);
         res.write('data: [DONE]\n\n');
         reservedUsage = null;
         res.end();
@@ -333,7 +370,7 @@ ${context}
         sessionId: activeSessionId,
         durationMs: Date.now() - t0
       });
-      res.json({ response: answer, warning: null, sessionId: activeSessionId });
+      res.json({ response: answer, warning: null, sessionId: activeSessionId, sources });
       reservedUsage = null;
     }
   } catch (err) {

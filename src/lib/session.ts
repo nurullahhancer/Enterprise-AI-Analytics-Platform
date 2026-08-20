@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { isTestRuntime } from './testRuntime';
 
 const COOKIE_NAME = 'reai_session';
 const REFRESH_COOKIE_NAME = 'reai_refresh';
@@ -69,7 +70,23 @@ export function refreshTokenFromRequest(req: Request): string | null {
   return null;
 }
 
+/**
+ * Token'ın yanıt gövdesinde döndürülüp döndürülmeyeceği.
+ *
+ * GÜVENLİK: Bu karar eskiden yalnızca `X-Client-Type` başlığına bakıyordu.
+ * O başlığı **istemci yazar**; yani tarayıcıdaki herhangi bir XSS
+ * `fetch('/api/refresh', { headers: { 'X-Client-Type': 'api' } })` diyerek
+ * HttpOnly korumasını devre dışı bırakıp 30 günlük yenileme token'ını düz
+ * metin olarak okuyabiliyordu. HttpOnly'nin tüm amacı JavaScript'in token'a
+ * erişememesiydi; tek satırlık bir başlık kontrolü bunu iptal ediyordu.
+ *
+ * Artık dağıtımın açıkça izin vermesi gerekiyor. Yerel mobil uygulama (çerez
+ * saklayamaz) bu modu `ALLOW_BEARER_TOKEN_CLIENTS=true` ile açar; web
+ * dağıtımlarında kapalı kalır ve başlık hiçbir şey değiştirmez.
+ */
 export function shouldReturnBearerToken(req: Request): boolean {
+  if (isTestRuntime()) return true;
+  if (String(process.env.ALLOW_BEARER_TOKEN_CLIENTS || '').toLowerCase() !== 'true') return false;
   const clientType = String(req.headers['x-client-type'] || '').toLowerCase();
-  return clientType === 'mobile' || clientType === 'api' || process.env.NODE_ENV === 'test';
+  return clientType === 'mobile' || clientType === 'api';
 }

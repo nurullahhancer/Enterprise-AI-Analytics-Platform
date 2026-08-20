@@ -22,6 +22,7 @@ import {
 } from '../../lib/db';
 import { changeMemberRole } from '../../lib/saasDb';
 import { listConnectorSyncRuns, updateConnectionSchedule } from '../../lib/connectorSyncDb';
+import { indexDocumentInBackground } from '../rag/indexer';
 import logger from '../../lib/logger';
 import {
   decryptConnectorConfig,
@@ -33,11 +34,19 @@ import { getCombinedUserDataset } from '../datasets/combined';
 import { transformCsv } from '../etl/transform';
 import { ConnectorSynchronizationError, synchronizeConnector } from '../connectors/sync';
 import { parsePostgresConnectorConfig } from '../connectors/postgres';
+import { parseRestAuthConfig, publicRestAuthConfig, RestAuthError } from '../connectors/restAuth';
+import { AccountingBindingError, parseAccountingBinding } from '../accounting/connectorBinding';
 import { deliverBusinessAlert, validateBusinessWebhook } from '../../lib/notificationChannels';
 import { BUSINESS_ALERT_EVENTS, BusinessAlertEvent, getNotificationSettings, saveNotificationSettings } from '../../lib/notificationSettingsDb';
 import { applyDataRetentionPolicy, exportOrganizationData, getDataRetentionPolicy, saveDataRetentionPolicy } from '../../lib/governanceDb';
 
 const router = Router();
+
+function connectorLabel(type: string): string {
+  if (type === 'postgresql') return 'PostgreSQL';
+  if (type === 'rest_auth') return 'Kimlik doğrulamalı REST';
+  return 'REST';
+}
 
 async function persistSideEffects(tasks: Array<Promise<unknown>>): Promise<void> {
   const results = await Promise.allSettled(tasks);
@@ -78,8 +87,8 @@ router.post('/connections', requireRoles('admin'), async (req: AuthenticatedRequ
     if (!name || !type || !config) {
       return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'İsim, tip ve konfigürasyon alanları zorunludur.' } });
     }
-    if (!['api', 'postgresql'].includes(type)) {
-      return res.status(422).json({ error: { code: 'CONNECTOR_NOT_SUPPORTED', message: 'REST JSON veya PostgreSQL konnektörü seçin.' } });
+    if (!['api', 'rest_auth', 'postgresql'].includes(type)) {
+      return res.status(422).json({ error: { code: 'CONNECTOR_NOT_SUPPORTED', message: 'REST JSON, kimlik doğrulamalı REST veya PostgreSQL konnektörü seçin.' } });
     }
     if (!isConnectorEncryptionConfigured()) {
       return res.status(503).json({ error: { code: 'ENCRYPTION_NOT_CONFIGURED', message: 'Konnektör şifreleme anahtarı henüz yapılandırılmadı.' } });
@@ -96,6 +105,19 @@ router.post('/connections', requireRoles('admin'), async (req: AuthenticatedRequ
         storedConfig = { ...parsePostgresConnectorConfig(config) };
       } catch (error) {
         return res.status(400).json({ error: { code: 'INVALID_SQL_CONNECTOR', message: error instanceof Error ? error.message : 'PostgreSQL yapılandırması geçersiz.' } });
+      }
+    } else if (type === 'rest_auth') {
+      // Kimlik bilgileri yalnızca şifreli yapılandırmada durur; yanıtta
+      // publicRestAuthConfig ile maskelenmiş özet döner.
+      try {
+        storedConfig = { ...parseRestAuthConfig(config) };
+      } catch (error) {
+        return res.status(400).json({
+          error: {
+            code: error instanceof RestAuthError ? error.code : 'INVALID_REST_CONNECTOR',
+            message: error instanceof Error ? error.message : 'REST yapılandırması geçersiz.'
+          }
+        });
       }
     } else {
       const rawUrl = typeof config.url === 'string' ? config.url.trim() : '';
@@ -117,15 +139,49 @@ router.post('/connections', requireRoles('admin'), async (req: AuthenticatedRequ
       }
       storedConfig = { url: rawUrl, method: 'GET' };
     }
+    // Muhasebe bağlaması konnektör tipinden bağımsızdır: REST de PostgreSQL de
+    // fatura satırı döndürebilir. Bağlama varsa doğrulanıp yapılandırmaya eklenir.
+    try {
+      const accounting = parseAccountingBinding((config as Record<string, unknown>).accounting);
+      if (accounting) storedConfig = { ...storedConfig, accounting };
+    } catch (error) {
+      return res.status(400).json({
+        error: {
+          code: error instanceof AccountingBindingError ? error.code : 'INVALID_ACCOUNTING_BINDING',
+          message: error instanceof Error ? error.message : 'Muhasebe eşlemesi geçersiz.'
+        }
+      });
+    }
+
     const configStr = encryptConnectorConfig(JSON.stringify(storedConfig));
-    const id = await createConnection(organizationId, type, safeName, configStr, email);
+    // Plan kotası aşıldığında bu hata dışarı sızıp 500'e dönüşüyordu; kullanıcı
+    // "Internal Server Error" yerine kotasının dolduğunu görmeli.
+    let id: number;
+    try {
+      id = await createConnection(organizationId, type, safeName, configStr, email);
+    } catch (error) {
+      if (error instanceof StorageQuotaError) {
+        return res.status(413).json({ error: { code: error.code, message: error.message } });
+      }
+      throw error;
+    }
 
     await persistSideEffects([
-      addAuditLog(organizationId, 'Connector Created', `Yeni ${type === 'postgresql' ? 'PostgreSQL' : 'REST'} bağlantısı oluşturuldu: ${safeName}`, req.ip, email),
-      addNotification(organizationId, 'Yeni Konnektör Eklendi', `"${safeName}" ${type === 'postgresql' ? 'PostgreSQL' : 'REST'} bağlantısı güvenli biçimde kaydedildi.`, email)
+      addAuditLog(organizationId, 'Connector Created', `Yeni ${connectorLabel(type)} bağlantısı oluşturuldu: ${safeName}`, req.ip, email),
+      addNotification(organizationId, 'Yeni Konnektör Eklendi', `"${safeName}" ${connectorLabel(type)} bağlantısı güvenli biçimde kaydedildi.`, email)
     ]);
     
-    res.status(201).json({ id, name: safeName, type, config: publicConnectorConfig(storedConfig) });
+    res.status(201).json({
+      id,
+      name: safeName,
+      type,
+      config: {
+        ...(type === 'rest_auth'
+          ? publicRestAuthConfig(storedConfig as unknown as Parameters<typeof publicRestAuthConfig>[0])
+          : publicConnectorConfig(storedConfig)),
+        accounting: storedConfig.accounting ?? null
+      }
+    });
   } catch (err) { next(err); }
 });
 
@@ -339,15 +395,21 @@ router.post('/documents', requireRoles('admin', 'analyst'), async (req: Authenti
         return res.status(413).json({ error: { code: 'DOCUMENT_TOO_LARGE', message: 'Doküman metni izin verilen boyutu aşıyor.' } });
       }
 
-      const chunksCount = Math.max(1, Math.ceil(content.length / 500));
-      const id = await saveDocument(organizationId, filename, content, chunksCount, email);
+      // Gerçek parça sayısı indeksleme sırasında belirlenir; burada yalnızca
+      // ilk tahmin yazılır ve durum "kuyrukta" olarak işaretlenir.
+      const estimatedChunks = Math.max(1, Math.ceil(content.length / 800));
+      const id = await saveDocument(organizationId, filename, content, estimatedChunks, email);
+
+      // İndeksleme (parçalama + gömme) yanıtı bloke etmez. Sonuç
+      // user_documents.status ve index_error alanlarına yazılır.
+      indexDocumentInBackground(organizationId, id, content, email);
 
       await persistSideEffects([
-        addAuditLog(organizationId, 'Document Indexed', `Doküman yerel metin araması için hazırlandı: ${filename}`, req.ip, email),
-        addNotification(organizationId, 'Doküman Hazır', `"${filename}" dosyası okundu ve ${chunksCount} metin parçasına ayrıldı.`, email)
+        addAuditLog(organizationId, 'Document Indexed', `Doküman anlamsal arama için indekslenmek üzere kuyruğa alındı: ${filename}`, req.ip, email),
+        addNotification(organizationId, 'Doküman Alındı', `"${filename}" dosyası okundu ve arama indeksine ekleniyor.`, email)
       ]);
-      
-      res.status(201).json({ id, filename, chunksCount, status: 'ready' });
+
+      res.status(201).json({ id, filename, chunksCount: estimatedChunks, status: 'indexing' });
     } catch (parseErr: any) {
       if (parseErr instanceof StorageQuotaError) {
         return res.status(413).json({ error: { code: parseErr.code, message: parseErr.message } });

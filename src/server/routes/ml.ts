@@ -1,9 +1,10 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest, requireRoles } from '../index';
 import { CombinedDataset, getCombinedUserDataset } from '../datasets/combined';
-import { buildMlForecast, buildMlInsights } from '../ml/pipeline';
+import { buildFullValidatedAnalysis, buildMlForecast, buildMlInsights, listForecastTargets } from '../ml/pipeline';
 import { parseCsv } from '../ml/parser';
 import { enqueueJob, getJobStatus, MlQueueLimitError } from '../ml/jobQueue';
+import { AnalysisCache, analysisCacheKey } from '../cache/analysisCache';
 import logger from '../../lib/logger';
 import { consumeUsage, PlanQuotaError, recordAiProviderUsage, refundUsage } from '../../lib/saasDb';
 import {
@@ -133,6 +134,16 @@ function analysisParameters(body: Record<string, unknown> | undefined): { target
   return { targetColumn, periods };
 }
 
+/**
+ * Ayni veri + ayni hedef + ayni ufuk icin uretilmis analiz sonucu.
+ *
+ * "Gelecek Tahmini" ekrani artik acilir acilmaz tahmini kendiliginden
+ * calistiriyor. Onbellek olmasaydi her sekme ziyareti bir ML kotasi ve bir
+ * analiz kaydi tuketirdi. Anahtar icerigin ozetinden turedigi icin veri
+ * degistiginde otomatik olarak gecersizlesir; bayat tahmin donemez.
+ */
+const analyzeCache = new AnalysisCache<Record<string, unknown>>(24);
+
 async function persistAnalysisResult(input: {
   req: AuthenticatedRequest;
   dataset: CombinedDataset;
@@ -205,8 +216,86 @@ router.post('/analyze', async (req: AuthenticatedRequest, res: Response, next: N
     if (targetColumn && !headers.includes(targetColumn)) {
       return res.status(400).json({ error: { code: 'TARGET_COLUMN_NOT_FOUND', message: 'Seçilen hedef kolon analiz kapsamındaki veride bulunamadı.' } });
     }
+
+    /**
+     * Ölçüt olmayan bir kolon için tahmin üretilmez.
+     *
+     * Ölçüldü: "temsilci" (Temsilci-1..25 gibi isimler) hedef verildiğinde
+     * sistem sessizce bir tahmin döndürüyordu — çünkü metin, sayıya
+     * zorlanabiliyordu. Sayı gibi görünen bir çıktı, dayanağı olmadığı hâlde
+     * karar verilebilirmiş izlenimi yarattığı için sessiz kalmak en kötü
+     * seçenek. Arayüz artık böyle bir kolon sunmuyor; bu kontrol API'yi
+     * doğrudan çağıran istemciler için ikinci savunma hattıdır.
+     */
+    if (targetColumn) {
+      const allowed = listForecastTargets(dataset.file_content, dataset.filename);
+      if (!allowed.some((target) => target.column === targetColumn)) {
+        return res.status(400).json({
+          error: {
+            code: 'TARGET_COLUMN_NOT_MEASURABLE',
+            message: `"${targetColumn}" sayısal bir iş ölçütü değil (tarih, kimlik veya metin kolonu olabilir); bu kolon için tahmin üretilemez.`,
+            details: { forecastableColumns: allowed.map((target) => target.column) }
+          }
+        });
+      }
+    }
     const analysisBody = { target_column: targetColumn, periods };
+
+    // Onbellek isabetinde hicbir ML isi yapilmaz; bu yuzden kota da tuketilmez.
+    const analyzeKey = analysisCacheKey(
+      organizationId,
+      dataset.file_content,
+      'analyze',
+      targetColumn ?? '',
+      periods
+    );
+    const cachedAnalysis = analyzeCache.get(analyzeKey);
+    if (cachedAnalysis) return res.json({ ...cachedAnalysis, cached: true });
+
     await consumeUsage(organizationId, 'ml_runs', 1, req.user!.email);
+
+    /**
+     * Yedeğe düşme politikası.
+     *
+     * Her hatada yedeğe düşmek yanlıştı: ML servisi "bu veri analiz edilemez"
+     * dediğinde (4xx) yerleşik motorla devam etmek, gerçek bir veri sorununu
+     * gizleyip kullanıcıya zayıf bir sonucu sorunsuzmuş gibi sunar. Bu yüzden
+     * yalnızca **altyapı** hataları (ulaşılamama, zaman aşımı, 5xx,
+     * yapılandırılmamış servis) yedeği tetikler; veri hataları yüzeye çıkar.
+     *
+     * Yedek devreye girdiğinde sonuç sessizce dönmez: hangi motorun ürettiği
+     * `engine` alanında ve uyarı olarak kayda geçer.
+     */
+    const runAnalysisWithFallback = async () => {
+      try {
+        const serviceResult = await analyzeWithFastApi(organizationId, dataset, analysisBody);
+        return { ...serviceResult, engine: 'ml_service' as const };
+      } catch (fastApiErr) {
+        const status = fastApiErr instanceof MlServiceError ? fastApiErr.serviceStatus : 0;
+        const isDataProblem = status >= 400 && status < 500;
+        if (isDataProblem) {
+          logger.warn('ML servisi veriyi reddetti; yedek motora düşülmedi.', { status });
+          throw fastApiErr;
+        }
+
+        logger.info('ML servisine ulaşılamadı, yerleşik yedek motor devreye alındı.', {
+          status,
+          error: (fastApiErr as Error).message
+        });
+        const fallback = buildFullValidatedAnalysis(dataset.file_content, dataset.filename, targetColumn, periods);
+        if (!fallback.forecast) {
+          // Yedek motor da sonuç üretemediyse başarısızlığı gizlemeyiz.
+          throw new MlServiceError(503, 'ML servisi yanıt vermedi ve yerleşik motor bu veriden doğrulanabilir bir tahmin üretemedi.');
+        }
+        return {
+          ...fallback,
+          warnings: [
+            'YEDEK_MOTOR: ML servisine ulaşılamadığı için analiz yerleşik yedek motorla üretildi; sonuçlar servis modelleri kadar ayrıntılı değildir.',
+            ...(Array.isArray(fallback.warnings) ? fallback.warnings : [])
+          ]
+        };
+      }
+    };
 
     const threshold = Number(process.env.ML_ANALYZE_ASYNC_THRESHOLD_CHARS || 0);
     const requestedAsync = req.body?.async === true || req.query.async === '1';
@@ -219,8 +308,10 @@ router.post('/analyze', async (req: AuthenticatedRequest, res: Response, next: N
           filename: dataset.filename,
           run: async () => {
             try {
-              const result = await analyzeWithFastApi(organizationId, dataset, analysisBody);
-              return await persistAnalysisResult({ req, dataset, targetColumn, periods, result });
+              const result = await runAnalysisWithFallback();
+              const persisted = await persistAnalysisResult({ req, dataset, targetColumn, periods, result });
+              analyzeCache.set(analyzeKey, persisted);
+              return persisted;
             } catch (error) {
               await refundMlReservation(organizationId);
               throw error;
@@ -243,8 +334,10 @@ router.post('/analyze', async (req: AuthenticatedRequest, res: Response, next: N
     }
 
     try {
-      const result = await analyzeWithFastApi(organizationId, dataset, analysisBody);
-      res.json(await persistAnalysisResult({ req, dataset, targetColumn, periods, result }));
+      const result = await runAnalysisWithFallback();
+      const persisted = await persistAnalysisResult({ req, dataset, targetColumn, periods, result });
+      analyzeCache.set(analyzeKey, persisted);
+      res.json(persisted);
     } catch (error) {
       await refundMlReservation(organizationId);
       throw error;
@@ -275,7 +368,12 @@ router.get('/analyses', async (req: AuthenticatedRequest, res: Response, next: N
           datasetFilename: run.datasetFilename,
           targetColumn: run.targetColumn,
           periods: run.periods,
-          confidence: Number(forecast?.confidence || 0),
+          // null güven "doğrulanmadı" demektir; 0'a çevirmek bunu "sıfır
+          // güvenilir" gibi gösterirdi.
+          confidence: forecast?.confidence === null || forecast?.confidence === undefined
+            ? null
+            : Number(forecast.confidence),
+          engine: (run.result as Record<string, unknown>)?.engine ?? null,
           metrics: forecast?.metrics || {},
           hasInterpretation: Boolean(run.interpretation),
           createdBy: run.createdBy,

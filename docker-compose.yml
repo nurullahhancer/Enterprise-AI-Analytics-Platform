@@ -35,6 +35,9 @@ services:
       JWT_ISSUER: ${JWT_ISSUER:-reai-platform}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-reai-web}
       JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-1800}
+      # Yalnizca yerel mobil uygulama icin acilir; web dagitiminda kapali kalmali.
+      ALLOW_BEARER_TOKEN_CLIENTS: ${ALLOW_BEARER_TOKEN_CLIENTS:-false}
+      REFRESH_REUSE_GRACE_MS: ${REFRESH_REUSE_GRACE_MS:-30000}
       DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?DATA_ENCRYPTION_KEY is required}
       AI_PROVIDER: ${AI_PROVIDER:-auto}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
@@ -115,7 +118,10 @@ services:
     stop_grace_period: 20s
 
   postgres:
-    image: postgres:17-alpine
+    # pgvector uzantısı RAG doküman parçalarının vektör araması için gereklidir
+    # (bkz. docs/ADR-012-rag-vector-store.md). Uzantı yoksa uygulama otomatik
+    # olarak ikili saklama + uygulama tarafı aramaya düşer, yalnızca yavaşlar.
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     init: true
     environment:

@@ -16,7 +16,8 @@ describePostgres('PostgreSQL forced tenant isolation', () => {
       'organization_entitlements', 'billing_checkouts', 'billing_events',
       'usage_counters', 'user_usage_counters', 'organization_ai_settings',
       'organization_ai_credit_wallet', 'usage_bonus_allocations',
-      'usage_threshold_events', 'ai_credit_purchases', 'ai_provider_usage'
+      'usage_threshold_events', 'ai_credit_purchases', 'ai_provider_usage',
+      'document_chunks'
     ];
     const rows = await database.all<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
       `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity

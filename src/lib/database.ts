@@ -50,7 +50,9 @@ function postgresSql(sql: string): string {
 }
 
 function createSqliteDatabase(): PlatformDatabase {
-  const configuredPath = process.env.DB_PATH || (process.env.NODE_ENV === 'test' ? ':memory:' : 'data/reai.db');
+  const configuredPath = process.env.NODE_ENV === 'test'
+    ? (process.env.DB_PATH && process.env.DB_PATH !== 'data/reai.db' ? process.env.DB_PATH : ':memory:')
+    : (process.env.DB_PATH || 'data/reai.db');
   const filename = configuredPath === ':memory:' ? configuredPath : path.resolve(process.cwd(), configuredPath);
   if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o750 });
 

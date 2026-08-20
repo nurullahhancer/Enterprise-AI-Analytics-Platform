@@ -5,14 +5,38 @@
 
 import logger from '../../lib/logger';
 import {
-  parseCsv, toNumber, normalizeLabel, findColumn,
-  parseFlexibleDate, formatDateOnly, inferColumnKind, ColumnKind
+  columnToNumbers, parseCsvShared, toNumber, normalizeLabel, findColumn,
+  parseFlexibleDate, parseDateWithOrder, inferDateOrder, formatDateOnly, inferColumnKind, ColumnKind
 } from './parser';
+import { buildSegments, buildValidatedForecast, detectAnomalies, SeriesPoint } from './forecastEngine';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface ForecastPoint { row: string; actual?: number; predicted: number }
 export interface AnomalyPoint  { index: number; name: string; value: number; z: number }
+
+/**
+ * Tahminin neye dayandığı ve neyin garantisi olmadığı.
+ *
+ * Ekrandaki büyük yüzde, geçmiş veriye **uyum** skorudur; gelecekteki isabet
+ * ölçüsü değildir (kodun kendi yorumu da bunu söylüyordu ama ekran "Uyum
+ * Skoru" başlığıyla otoriter bir sayı gösteriyordu). Bir bakkal bu sayıyı
+ * "tahmin %55 doğru" diye okur. Ürün, neyin ölçüldüğünü ve daha iyi bir
+ * tahmin için neyin gerektiğini kendisi söylemek zorunda.
+ */
+export interface ForecastReadiness {
+  level: 'good' | 'limited' | 'insufficient';
+  /** Zaman ekseni olarak kullanılan kolon; yoksa tahmin sıra numarasına dayanır. */
+  dateColumn: string | null;
+  /** Seride kaç zaman noktası var (gün veya seçilen dönem). */
+  timePoints: number;
+  periodLabel: string;
+  /** Kullanıcının yapabileceği somut şeyler. */
+  requirements: string[];
+  /** Her durumda geçerli olan dürüst sınırlar. */
+  caveats: string[];
+  headline: string;
+}
 
 export interface MlForecastResult {
   filename: string;
@@ -29,6 +53,7 @@ export interface MlForecastResult {
   series: Array<{ row: string; actual: number; predicted: number }>;
   forecast: Array<{ row: string; predicted: number }>;
   anomalies: AnomalyPoint[];
+  readiness: ForecastReadiness;
 }
 
 export interface MlInsightsResult {
@@ -57,11 +82,13 @@ export interface DatasetSummary {
   valueColumn: string | null;
   costColumn: string | null;
   churnColumn: string | null;
+  returnColumn: string | null;
   totalRevenue: number;
   totalCost: number;
-  churnRate: number;
+  churnRate: number | null;
+  returnRate: number | null;
   grossMargin: number;
-  chartData: Array<{ name: string; ciro: number; maliyet: number; churn: number }>;
+  chartData: Array<{ name: string; ciro: number; maliyet: number; churn: number | null }>;
 }
 
 export interface DataProfile {
@@ -115,6 +142,7 @@ function aggregateByFixedPeriod(
   periodDays: number
 ): Array<{ row: string; actual: number }> {
   const dated = series
+    // `row` bu noktada zaten ISO biçimli (yyyy-aa-gg); sıra belirsizliği yok.
     .map((p) => ({ ...p, date: parseFlexibleDate(p.row) }))
     .filter((p): p is { row: string; actual: number; date: Date } => p.date !== null)
     .sort((a, b) => a.date.getTime() - b.date.getTime());
@@ -151,20 +179,23 @@ function selectTargetColumn(headers: string[], body: string[][], filename = "dat
   const numericColumns = headers
     .map((header, i) => {
       const rawValues = body.map((r) => r[i] ?? "");
-      const values = rawValues.map((value) => toNumber(value));
-      const parsedValues = values.filter((v): v is number => v !== null);
+      const parsedValues = columnToNumbers(rawValues).filter((v): v is number => v !== null);
       const columnType = inferColumnKind(header, rawValues, parsedValues);
       const nonZeroCount = parsedValues.filter((v) => v !== 0).length;
       const mean = parsedValues.length === 0 ? 0 : parsedValues.reduce((s, v) => s + v, 0) / parsedValues.length;
       const variance = parsedValues.length === 0 ? 0 : parsedValues.reduce((s, v) => s + (v - mean) ** 2, 0) / parsedValues.length;
       const nh = normalizeLabel(header);
-      const totalValueHint = /ciro|gelir|revenue|sales|satis|amount|tutar|toplam|total|net|brut/.test(nh) ? 6 : 0;
+      const totalValueHint = /ciro|gelir|revenue|sales|satis|amount|tutar|toplam|total|net|brut|matrah/.test(nh) ? 6 : 0;
+      // Vergi kolonu bir işletmenin "toplam değeri" değildir: KDV tahsil edilip
+      // devlete aktarılır. Ciro kolonuyla aynı puanı alırsa panonun başlık
+      // metriği KDV'yi gösterebiliyordu.
+      const taxPenalty = /(^|_)(kdv|vergi|tax|vat|stopaj|tevkifat|otv)(_|$)|kdv|vergi/.test(nh) ? -4 : 0;
       const unitPriceHint = /fiyat|price/.test(nh) ? 2 : 0;
       const weakHint = /birim|unit|adet|quantity|qty|miktar|count|sayi|number/.test(nh) ? -2 : 0;
       const idPenalty = /(^id$| id$|_id|kod|code|telefon|phone|email|mail)/.test(nh) ? -5 : 0;
       const datePenalty = /date|tarih|zaman|time/.test(nh) ? -5 : 0;
       const coverage = body.length === 0 ? 0 : parsedValues.length / body.length;
-      const score = totalValueHint + unitPriceHint + weakHint + idPenalty + datePenalty + coverage + (nonZeroCount > 0 ? 1 : -3) + (variance > 0 ? 1 : -2);
+      const score = totalValueHint + unitPriceHint + weakHint + idPenalty + datePenalty + taxPenalty + coverage + (nonZeroCount > 0 ? 1 : -3) + (variance > 0 ? 1 : -2);
       return { header, index: i, parsedValues, nonZeroCount, missingCount: body.length - parsedValues.length, zeroCount: parsedValues.length - nonZeroCount, score: Math.round(score * 1000) / 1000, columnType };
     })
     .filter((c) => (c.columnType === "numeric" || c.columnType === "currency") && c.parsedValues.length > 0)
@@ -182,7 +213,7 @@ function selectTargetColumn(headers: string[], body: string[][], filename = "dat
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 export function buildDatasetSummary(fileContent: string, filename = "dataset.csv"): DatasetSummary {
-  const rows = parseCsv(fileContent);
+  const rows = parseCsvShared(fileContent);
   const headers = rows[0] ?? [];
   const body = rows.slice(1);
   const targetSelection = selectTargetColumn(headers, body, filename);
@@ -191,7 +222,7 @@ export function buildDatasetSummary(fileContent: string, filename = "dataset.csv
   if (regionIndex === -1) {
     const profiles = headers.map((h, i) => {
       const vals = body.map((r) => r[i] ?? "");
-      const nums = vals.map((v) => toNumber(v)).filter((v): v is number => v !== null);
+      const nums = columnToNumbers(vals).filter((v): v is number => v !== null);
       return { index: i, type: inferColumnKind(h, vals, nums) };
     });
     const first = profiles.find((c) => c.type === "categorical");
@@ -200,42 +231,145 @@ export function buildDatasetSummary(fileContent: string, filename = "dataset.csv
   const regionColumn = regionIndex >= 0 ? headers[regionIndex] : "Kategori";
   const revenueIndex = findColumn(headers, ["revenue", "ciro", "sales", "satış", "satis", "gelir", "amount", "tutar"]);
   const costIndex = findColumn(headers, ["cost", "maliyet", "expense", "gider"]);
-  const churnIndex = findColumn(headers, ["churn", "kayıp", "kayip", "risk", "iade", "returned", "return"]);
-  const numericColumns = headers.map((h, i) => ({ header: h, index: i, values: body.map((r) => toNumber(r[i])).filter((v): v is number => v !== null) })).filter((c) => c.values.length > 0);
+  const churnIndex = findColumn(headers, ["churn", "kayıp", "kayip", "müşteri kaybı", "musteri kaybi"]);
+  const returnIndex = findColumn(headers, ["iade", "returned", "return", "refund"]);
+  /**
+   * Sayılar kolon başına tek bir ayraç kararıyla okunur.
+   *
+   * Ölçüldü: gerçek bir perakende dosyasında değer bazında okuma, indirilen
+   * "Dashboard Raporu"nda toplam değeri 322.966,75 yerine 187.716.499,64
+   * gösteriyordu. Bu rakam kullanıcının muhasebecisine verdiği rapora
+   * giriyordu — panodaki bir grafikten çok daha ciddi bir hata.
+   */
+  const columnNumbers = headers.map((_, index) => columnToNumbers(body.map((row) => row[index] ?? '')));
+  const numericColumns = headers
+    .map((h, i) => ({ header: h, index: i, values: columnNumbers[i].filter((v): v is number => v !== null) }))
+    .filter((c) => c.values.length > 0);
 
   const valueIndex = targetSelection.index;
-  const totalRevenue = valueIndex >= 0 ? body.reduce((s, r) => s + (toNumber(r[valueIndex]) ?? 0), 0) : 0;
-  const totalCost = costIndex >= 0 ? body.reduce((s, r) => s + (toNumber(r[costIndex]) ?? 0), 0) : 0;
+  const sumColumn = (index: number) =>
+    index >= 0 ? columnNumbers[index].reduce((sum: number, value) => sum + (value ?? 0), 0) : 0;
+  const totalRevenue = sumColumn(valueIndex);
+  const totalCost = sumColumn(costIndex);
 
-  const isPos = (v?: string) => { if (!v) return false; const n = v.trim().toLowerCase(); return n === "evet" || n === "yes" || n === "true" || n === "1" || n === "y"; };
-  const isChurned = (r: string[]) => { if (churnIndex < 0) return false; const v = r[churnIndex]; const n = toNumber(v); return n !== null ? n > 0 : isPos(v); };
-  const churnCount = churnIndex >= 0 ? body.filter(isChurned).length : 0;
-  const churnRate = body.length === 0 ? 0 : (churnCount / body.length) * 100;
+  const isPos = (v?: string) => {
+    if (!v) return false;
+    const n = v.trim().toLowerCase();
+    return n === "evet" || n === "yes" || n === "true" || n === "1" || n === "y";
+  };
+
+  const computeColumnRate = (colIndex: number): { rate: number | null; isAmount: boolean; isRate: boolean } => {
+    if (colIndex < 0) return { rate: null, isAmount: false, isRate: false };
+    const colHeader = normalizeLabel(headers[colIndex]);
+    const rawVals = body.map((r) => r[colIndex] ?? '');
+    const numVals = columnNumbers[colIndex].filter((v): v is number => v !== null);
+
+    const isRateOrPercent = /oran|rate|pct|yuzde|ratio|yüzde/.test(colHeader);
+    const isAmountOrCurrency = /tutar|amount|fiyat|price|cost|maliyet|gelir|tl|usd|eur|\$|₺/.test(colHeader)
+      || (!isRateOrPercent && numVals.length > 0 && numVals.some((v) => v > 1.0) && numVals.some((v) => v > 10.0));
+
+    let calculatedRate = 0;
+    if (isAmountOrCurrency) {
+      const totalAmount = sumColumn(colIndex);
+      calculatedRate = totalRevenue > 0 ? (totalAmount / totalRevenue) * 100 : 0;
+    } else if (isRateOrPercent && numVals.length > 0) {
+      const avg = numVals.reduce((s, v) => s + v, 0) / numVals.length;
+      calculatedRate = avg <= 1.0 ? avg * 100 : avg;
+    } else {
+      const isMatched = (r: string[]) => {
+        const v = r[colIndex];
+        const n = toNumber(v);
+        return n !== null ? n === 1 : isPos(v);
+      };
+      const count = body.filter(isMatched).length;
+      calculatedRate = body.length === 0 ? 0 : (count / body.length) * 100;
+    }
+    return { rate: calculatedRate, isAmount: isAmountOrCurrency, isRate: isRateOrPercent };
+  };
+
+  const churnInfo = computeColumnRate(churnIndex);
+  const returnInfo = computeColumnRate(returnIndex);
+  const churnRate = churnInfo.rate;
+  const returnRate = returnInfo.rate;
+
   const grossMargin = totalRevenue === 0 ? 0 : ((totalRevenue - totalCost) / totalRevenue) * 100;
 
-  const groups = new Map<string, { name: string; ciro: number; maliyet: number; churn: number; count: number }>();
+  const groups = new Map<string, { name: string; ciro: number; maliyet: number; churnAmount: number; churnCount: number; count: number; rates: number[] }>();
   body.forEach((r, i) => {
     const name = regionIndex >= 0 ? r[regionIndex] || `Satır ${i + 1}` : `Satır ${i + 1}`;
-    const cur = groups.get(name) ?? { name, ciro: 0, maliyet: 0, churn: 0, count: 0 };
-    cur.ciro += valueIndex >= 0 ? toNumber(r[valueIndex]) ?? 0 : 0;
-    cur.maliyet += costIndex >= 0 ? toNumber(r[costIndex]) ?? 0 : 0;
-    cur.churn += isChurned(r) ? 1 : 0; cur.count += 1;
+    const cur = groups.get(name) ?? { name, ciro: 0, maliyet: 0, churnAmount: 0, churnCount: 0, count: 0, rates: [] };
+    // Grafik satırları da aynı kolon kararını kullanır; aksi hâlde toplam ile
+    // grafiğin toplamı birbirini tutmazdı.
+    const rowCiro = valueIndex >= 0 ? columnNumbers[valueIndex][i] ?? 0 : 0;
+    const rowCost = costIndex >= 0 ? columnNumbers[costIndex][i] ?? 0 : 0;
+    cur.ciro += rowCiro;
+    cur.maliyet += rowCost;
+    cur.count += 1;
+
+    if (churnIndex >= 0) {
+      const v = r[churnIndex];
+      const numVal = columnNumbers[churnIndex][i] ?? null;
+      if (churnInfo.isAmount) {
+        cur.churnAmount += numVal ?? 0;
+      } else if (churnInfo.isRate) {
+        if (numVal !== null) cur.rates.push(numVal <= 1.0 ? numVal * 100 : numVal);
+      } else {
+        const isPosVal = isPos(v) || numVal === 1;
+        cur.churnCount += isPosVal ? 1 : 0;
+      }
+    }
     groups.set(name, cur);
   });
-  const chartData = Array.from(groups.values()).slice(0, 12).map((g) => ({ name: g.name, ciro: Math.round(g.ciro * 100) / 100, maliyet: Math.round(g.maliyet * 100) / 100, churn: g.count === 0 ? 0 : Math.round((g.churn / g.count) * 1000) / 10 }));
 
-  return { filename, rowCount: body.length, columnCount: headers.length, columns: headers, regionColumn, valueColumn: targetSelection.header, costColumn: costIndex >= 0 ? headers[costIndex] : null, churnColumn: churnIndex >= 0 ? headers[churnIndex] : null, totalRevenue: Math.round(totalRevenue * 100) / 100, totalCost: Math.round(totalCost * 100) / 100, churnRate: Math.round(churnRate * 10) / 10, grossMargin: Math.round(grossMargin * 10) / 10, chartData };
+  const chartData = Array.from(groups.values()).slice(0, 12).map((g) => {
+    let groupChurnRate: number | null = null;
+    if (churnIndex >= 0) {
+      if (churnInfo.isAmount) {
+        groupChurnRate = g.ciro > 0 ? (g.churnAmount / g.ciro) * 100 : 0;
+      } else if (churnInfo.isRate && g.rates.length > 0) {
+        groupChurnRate = g.rates.reduce((s, r) => s + r, 0) / g.rates.length;
+      } else if (g.count > 0) {
+        groupChurnRate = (g.churnCount / g.count) * 100;
+      }
+    }
+    return {
+      name: g.name,
+      ciro: Math.round(g.ciro * 100) / 100,
+      maliyet: Math.round(g.maliyet * 100) / 100,
+      churn: groupChurnRate !== null ? Math.round(groupChurnRate * 10) / 10 : null
+    };
+  });
+
+  return {
+    filename,
+    rowCount: body.length,
+    columnCount: headers.length,
+    columns: headers,
+    regionColumn,
+    valueColumn: targetSelection.header,
+    costColumn: costIndex >= 0 ? headers[costIndex] : null,
+    churnColumn: churnIndex >= 0 ? headers[churnIndex] : null,
+    returnColumn: returnIndex >= 0 ? headers[returnIndex] : null,
+    totalRevenue: Math.round(totalRevenue * 100) / 100,
+    totalCost: Math.round(totalCost * 100) / 100,
+    churnRate: churnRate !== null ? Math.round(churnRate * 10) / 10 : null,
+    returnRate: returnRate !== null ? Math.round(returnRate * 10) / 10 : null,
+    grossMargin: Math.round(grossMargin * 10) / 10,
+    chartData
+  };
 }
 
 export function buildDataProfile(fileContent: string): DataProfile {
-  const rows = parseCsv(fileContent);
+  const rows = parseCsvShared(fileContent);
   const headers = rows[0] ?? [];
   const body = rows.slice(1);
   const rowCount = body.length;
   const columns = headers.map((header, i) => {
     const values = body.map((r) => r[i] ?? "");
     const nonEmpty = values.filter((v) => v.trim().length > 0);
-    const nums = values.map((v) => toNumber(v)).filter((v): v is number => v !== null);
+    // Kolon profili (min/ort/maks) da kolon bazlı ayraç kararını kullanır;
+    // aksi hâlde panodaki kolon özeti ile toplamlar birbirini tutmazdı.
+    const nums = columnToNumbers(values).filter((v): v is number => v !== null);
     const type = inferColumnKind(header, values, nums);
     const supNum = type === "numeric" || type === "currency";
     const topMap = new Map<string, number>();
@@ -249,20 +383,93 @@ export function buildDataProfile(fileContent: string): DataProfile {
   return { rowCount, columnCount: headers.length, datasetType, columns };
 }
 
+/**
+ * Tahmin edilebilir hedef kolonlar.
+ *
+ * Neden ayrı bir liste: "Gelecek Tahmini" ekranı hedef listesini istemci
+ * tarafında `type === 'numeric' || 'currency'` diye kuruyordu ve kolon
+ * sırasındaki ilkini varsayılan yapıyordu. Sonuç: kullanıcıya tahmin hedefi
+ * olarak "temsilci" (bir isim kolonu) ve "Düzenleme Tarihi" (bir tarih kolonu)
+ * sunuluyor, varsayılan olarak da "adet" seçiliyordu. Tarih kolonu seçilirse
+ * sunucu 400 dönüyordu — yani arayüz, sunucunun kabul etmediği bir seçeneği
+ * sunuyordu.
+ *
+ * Artık listeyi sunucu üretir; hem ekran hem doğrulama aynı kaynağı kullanır.
+ */
+export interface ForecastTarget {
+  column: string;
+  /** İş anlamı puanı; liste bu puana göre azalan sıradadır. */
+  score: number;
+  /** Ekranın varsayılan seçimi. */
+  recommended: boolean;
+  /** Değeri olan satırların oranı (0-1). */
+  coverage: number;
+  /** Kullanıcıya gösterilecek kısa uyarı; yoksa null. */
+  note: string | null;
+}
+
+function forecastTargetNote(header: string, coverage: number): string | null {
+  const name = normalizeLabel(header);
+  if (/(^|_)(kdv|vergi|tax|vat|stopaj|tevkifat|otv)(_|$)|kdv|vergi/.test(name)) {
+    return 'Vergi kolonu: tahsil edilip devlete aktarılır, işletmenin geliri değildir.';
+  }
+  if (/birim|unit/.test(name) && /fiyat|price/.test(name)) {
+    return 'Birim fiyat: toplam tutarı tahmin etmek genelde daha anlamlıdır.';
+  }
+  if (/adet|quantity|qty|miktar|count|sayi/.test(name)) {
+    return 'Adet/miktar kolonu: tutar yerine hacim tahmin edilir.';
+  }
+  if (coverage < 0.6) {
+    // Yuvarlama "%0" gösteremez: 20.005 satırın 5'inde değer olması "%0" değil,
+    // "%0,02"dir. Sıfır göstermek kolonu tamamen boş sanmaya yol açardı.
+    const percent = coverage * 100;
+    const formatted = percent >= 1 ? String(Math.round(percent)) : percent.toFixed(2).replace('.', ',');
+    return `Satırların yalnızca %${formatted}'inde değer var; tahmin zayıf olabilir.`;
+  }
+  return null;
+}
+
+export function listForecastTargets(fileContent: string, filename = "dataset.csv"): ForecastTarget[] {
+  const rows = parseCsvShared(fileContent);
+  const headers = rows[0] ?? [];
+  const body = rows.slice(1);
+  const selection = selectTargetColumn(headers, body, filename);
+
+  return selection.numericColumns.map((candidate, index) => {
+    const coverage = body.length === 0 ? 0 : candidate.parsedValues.length / body.length;
+    return {
+      column: candidate.header,
+      score: candidate.score,
+      recommended: index === 0,
+      coverage: Math.round(coverage * 100) / 100,
+      note: forecastTargetNote(candidate.header, coverage)
+    };
+  });
+}
+
 export function buildMlForecast(fileContent: string, filename = "dataset.csv"): MlForecastResult {
-  const rows = parseCsv(fileContent);
+  const rows = parseCsvShared(fileContent);
   const headers = rows[0] ?? [];
   const body = rows.slice(1);
   const targetSelection = selectTargetColumn(headers, body, filename);
   const dateSelection = pickDateColumn(headers, body);
   let series: Array<{ row: string; actual: number }> = [];
-  const targetMissingRows = body.length - body.filter((r) => targetSelection.index >= 0 && toNumber(r[targetSelection.index]) !== null).length;
+  // Tahmin serisi, hedef kolonun **kolon düzeyinde** çözülmüş sayılarından
+  // kurulur. Satır satır çevrildiğinde "12.50" ondalık, "1.234" binlik ayracı
+  // sanılıyor ve tahmin girdisi baştan bozuk oluyordu.
+  const targetNumbers = targetSelection.index >= 0
+    ? columnToNumbers(body.map((r) => r[targetSelection.index] ?? ''))
+    : [];
+  const targetMissingRows = body.length - targetNumbers.filter((value) => value !== null).length;
 
   if (dateSelection.index >= 0) {
     const dailyGroups = new Map<string, { date: Date; values: number[] }>();
-    body.forEach((r) => {
-      const actual = targetSelection.index >= 0 ? toNumber(r[targetSelection.index]) : null;
-      const parsedDate = parseFlexibleDate(r[dateSelection.index]);
+    // Gun/ay sirasi kolonun tamamina bakilarak bir kez belirlenir; aksi halde
+    // aa/gg/yyyy bicimli bir dosyada satirlarin bir kismi yanlis aya dusuyor.
+    const dateOrder = inferDateOrder(body.map((r) => r[dateSelection.index] ?? ''));
+    body.forEach((r, rowIndex) => {
+      const actual = targetSelection.index >= 0 ? targetNumbers[rowIndex] : null;
+      const parsedDate = parseDateWithOrder(r[dateSelection.index], dateOrder);
       if (actual !== null && parsedDate !== null) {
         const ds = formatDateOnly(parsedDate);
         const cur = dailyGroups.get(ds) ?? { date: parsedDate, values: [] };
@@ -276,7 +483,7 @@ export function buildMlForecast(fileContent: string, filename = "dataset.csv"): 
       .sort((a, b) => a.parsedDate.getTime() - b.parsedDate.getTime())
       .map(({ row, actual }) => ({ row, actual }));
   } else {
-    series = body.map((r, i) => ({ row: `Satır ${i + 1}`, actual: targetSelection.index >= 0 ? toNumber(r[targetSelection.index]) ?? 0 : 0 })).filter((p) => p.actual !== 0);
+    series = body.map((_, i) => ({ row: `Satır ${i + 1}`, actual: targetSelection.index >= 0 ? targetNumbers[i] ?? 0 : 0 })).filter((p) => p.actual !== 0);
   }
 
   const tl = targetSelection.header ? normalizeLabel(targetSelection.header) : "";
@@ -354,7 +561,60 @@ export function buildMlForecast(fileContent: string, filename = "dataset.csv"): 
     return { row: aggregationPeriodDays > 1 ? `${aggregationPeriodDays}G+${i + 1}` : `T+${i + 1}`, predicted: Math.round(guarded * 100) / 100 };
   });
 
-  return { filename, model: aggregationPeriodDays > 1 ? `${aggregationPeriodDays}-day aggregated ${selectedModel.description}` : selectedModel.description, targetColumn: targetSelection.header, rowCount: body.length, featureCount: Math.max(headers.length - 1, 0), trainRows: series.length, testRows: 0, confidence: displayConfidence, accuracy: Math.round(displayConfidence * 100), metrics: { mae: Math.round(mae * 100) / 100, rmse: Math.round(rmse * 100) / 100, r2: Math.round(r2 * 1000) / 1000, rawConfidence: Math.round(rawConfidence * 1000) / 1000 }, debug: { targetColumn: targetSelection.header, dateColumn: dateSelection.header, targetMissingRows, invalidDateRows: dateSelection.invalidCount, rmseIsSuspicious: suspicious, aggregationPeriodDays, aggregationReason, selectedModel: selectedModel.name }, series: series.map((p, i) => ({ row: p.row, actual: p.actual, predicted: Math.round(fitted[i] * 100) / 100 })), forecast, anomalies };
+  const periodLabel = aggregationPeriodDays > 1 ? `${aggregationPeriodDays} günlük dönem` : 'gün';
+  const requirements: string[] = [];
+  const caveats: string[] = [
+    'Gösterilen oran, geçmiş verideki dalgalanmaya ne kadar uyulduğunu anlatır; gelecekteki isabetin ölçüsü değildir.',
+    'Tahmin yalnızca geçmiş eğilimi uzatır. Kampanya, zam, tatil veya tek seferlik olayları bilemez.'
+  ];
+
+  let hazirlik: ForecastReadiness['level'] = 'good';
+  if (dateSelection.index < 0) {
+    hazirlik = 'insufficient';
+    requirements.push('Dosyada tarih kolonu yok. Tahmin, satır sırasına göre yapıldı; gerçek bir zaman tahmini için tarih içeren bir kolon ekleyin.');
+  }
+  if (!hasUsable || n < 8) {
+    hazirlik = 'insufficient';
+    requirements.push(`Şu an ${n} veri noktası var (${periodLabel} bazında). Anlamlı bir eğilim için en az 8, tercihen 24 nokta gerekir.`);
+  } else if (n < 24) {
+    if (hazirlik !== 'insufficient') hazirlik = 'limited';
+    requirements.push(`${n} veri noktasıyla çalışıldı (${periodLabel} bazında). 24 nokta ve üzeri geçmiş, eğilimi çok daha güvenilir yapar.`);
+  }
+  if (hazirlik !== 'insufficient' && suspicious) {
+    // Kusursuz uyum (hata payı tam sıfır) gerçek bir tahmin gücü değildir:
+    // hedef alan neredeyse her zaman zamandan türetilmiştir (sıra numarası,
+    // kümülatif toplam, sabit artışlı sayaç). Kullanıcıya "dalgalı veri" demek
+    // yanlış olurdu — tam tersi doğru; sebebi söylemek gerekiyor.
+    hazirlik = 'limited';
+    requirements.push(`"${targetSelection.header ?? 'Hedef'}" alanı geçmiş veriye kusursuz uyuyor. Bu genellikle alanın tarihten türetildiğini gösterir (sıra numarası, kümülatif toplam gibi); gerçek bir tahmin gücü anlamına gelmez.`);
+  } else if (hazirlik !== 'insufficient' && displayConfidence < 0.5) {
+    hazirlik = 'limited';
+    requirements.push('Geçmiş veri oldukça dalgalı; eğilim zayıf. Bu tahmini tek başına karar dayanağı yapmayın.');
+  }
+  if (targetMissingRows > 0) {
+    requirements.push(`${targetMissingRows.toLocaleString('tr-TR')} satırda "${targetSelection.header ?? 'hedef'}" değeri okunamadığı için tahmine katılmadı.`);
+  }
+  if (dateSelection.invalidCount > 0) {
+    requirements.push(`${dateSelection.invalidCount.toLocaleString('tr-TR')} satırdaki tarih çözülemedi ve zaman eksenine katılmadı.`);
+  }
+
+  const headline = hazirlik === 'insufficient'
+    ? 'Bu veriyle güvenilir bir gelecek tahmini yapılamaz; aşağıdaki eksikler giderilmeden sonuca dayanmayın.'
+    : hazirlik === 'limited'
+      ? 'Tahmin üretildi ama dayanağı zayıf; yön fikri verir, kesin sayı olarak kullanmayın.'
+      : 'Geçmiş veri eğilimi izlemeye yetiyor; tahmin yön göstergesi olarak kullanılabilir.';
+
+  const readiness: ForecastReadiness = {
+    level: hazirlik,
+    dateColumn: dateSelection.header ?? null,
+    timePoints: n,
+    periodLabel,
+    requirements,
+    caveats,
+    headline
+  };
+
+  return { filename, model: aggregationPeriodDays > 1 ? `${aggregationPeriodDays}-day aggregated ${selectedModel.description}` : selectedModel.description, targetColumn: targetSelection.header, rowCount: body.length, featureCount: Math.max(headers.length - 1, 0), trainRows: series.length, testRows: 0, confidence: displayConfidence, accuracy: Math.round(displayConfidence * 100), metrics: { mae: Math.round(mae * 100) / 100, rmse: Math.round(rmse * 100) / 100, r2: Math.round(r2 * 1000) / 1000, rawConfidence: Math.round(rawConfidence * 1000) / 1000 }, debug: { targetColumn: targetSelection.header, dateColumn: dateSelection.header, targetMissingRows, invalidDateRows: dateSelection.invalidCount, rmseIsSuspicious: suspicious, aggregationPeriodDays, aggregationReason, selectedModel: selectedModel.name }, series: series.map((p, i) => ({ row: p.row, actual: p.actual, predicted: Math.round(fitted[i] * 100) / 100 })), forecast, anomalies, readiness };
 }
 
 export function buildMlInsights(fileContent: string, filename = "dataset.csv"): MlInsightsResult {
@@ -413,7 +673,7 @@ export function recommendWidgets(profile: DataProfile, insights: MlInsightsResul
   }[template.key];
   const widgets: DashboardWidget[] = [
     { id: "kpi-revenue", type: "kpi", title: labels.total, score: summary.totalRevenue > 0 ? 0.96 : 0.55, data: { value: summary.totalRevenue, helper: `${summary.rowCount} satır, ${summary.columnCount} kolon`, format: "currency" } },
-    { id: "kpi-risk", type: "kpi", title: labels.risk, score: summary.churnRate > 0 ? 0.9 : 0.5, data: { value: summary.churnRate, helper: "Yüklenen veriden otomatik hesaplandı", format: "percent" } },
+    { id: "kpi-risk", type: "kpi", title: labels.risk, score: (summary.churnRate !== null && summary.churnRate > 0) || (summary.returnRate !== null && summary.returnRate > 0) ? 0.9 : ((summary.churnRate !== null || summary.returnRate !== null) ? 0.5 : 0), data: { value: summary.churnRate ?? summary.returnRate ?? null, helper: (summary.churnRate !== null || summary.returnRate !== null) ? "Yüklenen veriden otomatik hesaplandı" : "Hesaplanamadı", format: "percent" } },
     { id: "trend", type: "trend", title: `${summary.regionColumn || "Kategori"} · ${labels.distribution}`, score: summary.chartData.length > 1 ? 0.88 : 0.35, data: summary.chartData },
     { id: "top-n", type: "topN", title: labels.top, score: summary.chartData.length > 0 ? 0.76 : 0, data: [...summary.chartData].sort((a, b) => b.ciro - a.ciro).slice(0, 5) },
     { id: "profile", type: "profile", title: "Veri Profili", score: profile.columns.length > 0 ? 0.72 : 0, data: profile }
@@ -450,7 +710,7 @@ export interface NlpAnalysisResult {
 }
 
 export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
-  const rows = parseCsv(fileContent);
+  const rows = parseCsvShared(fileContent);
   if (rows.length <= 1) {
     return { hasComments: false, totalComments: 0, topComplaint: null, clusters: [], columnHeader: null };
   }
@@ -458,15 +718,17 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
   const headers = rows[0] ?? [];
   const body = rows.slice(1);
 
-  const commentPattern = /yorum|comment|feedback|şikayet|sikayet|review|destek|metin|mesaj|not|açıklama|aciklama|görüş|gorus|talep|şikayetler/i;
+  const commentPattern = /yorum|comment|feedback|şikayet|sikayet|review|destek|metin|mesaj|açıklama|aciklama|görüş|gorus|şikayetler/i;
 
   let targetColIndex = -1;
   let targetColHeader: string | null = null;
+  let isExplicitCommentHeader = false;
 
   for (let i = 0; i < headers.length; i++) {
     if (commentPattern.test(headers[i])) {
       targetColIndex = i;
       targetColHeader = headers[i];
+      isExplicitCommentHeader = true;
       break;
     }
   }
@@ -477,7 +739,8 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
       if (vals.length === 0) continue;
       const avgLen = vals.reduce((s, v) => s + v.length, 0) / vals.length;
       const numericCount = vals.filter((v) => toNumber(v) !== null).length;
-      if (avgLen > 15 && numericCount / vals.length < 0.2) {
+      // Sadece belirgin şekilde uzun metin içeren (ortalama > 25 karakter) kolonları aday seç
+      if (avgLen > 25 && numericCount / vals.length < 0.1) {
         targetColIndex = i;
         targetColHeader = headers[i];
         break;
@@ -522,6 +785,13 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
     }
   }
 
+  const otherCount = counts['Diğer Müşteri Geri Bildirimleri'] || 0;
+  // Eğer kolon açıkça bir yorum kolonu değilse ve hiçbir yorum bir şikayet/destek konusuna uymadıysa (hepsi "Diğer" ise)
+  // bu kolon bir geri bildirim kolonu değildir (örn: Kategori, Durum, Şehir vb.).
+  if (!isExplicitCommentHeader && otherCount === comments.length) {
+    return { hasComments: false, totalComments: 0, topComplaint: null, clusters: [], columnHeader: null };
+  }
+
   const totalComments = comments.length;
   const clusters: NlpClusterItem[] = Object.entries(counts)
     .map(([topic, count]) => ({
@@ -542,3 +812,126 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
   };
 }
 
+/**
+ * Yerleşik (yedek) tam analiz.
+ *
+ * ML servisi ulaşılamadığında bu yol devreye girer. Tahmin, aykırı değer ve
+ * segmentasyon hesapları `forecastEngine` modülüne devredilmiştir; buradaki iş
+ * yalnızca CSV'den güvenilir bir zaman serisi çıkarmak ve sonucu API zarfına
+ * yerleştirmektir.
+ *
+ * Önemli davranış: seri kurulamazsa **veri uydurulmaz**. Eski sürüm bu durumda
+ * `[100, 120, 110]` dizisi üretip üzerine tahmin yapıyordu; artık tahmin boş
+ * döner ve nedeni `warnings` içinde bildirilir.
+ */
+export function buildFullValidatedAnalysis(
+  fileContent: string,
+  filename = "dataset.csv",
+  customTargetColumn: string | null = null,
+  periods: number = 3
+) {
+  const rows = parseCsvShared(fileContent);
+  const headers = rows[0] ?? [];
+  const body = rows.slice(1);
+  const warnings: string[] = [];
+
+  let targetIndex = customTargetColumn ? headers.indexOf(customTargetColumn) : -1;
+  let targetHeader: string | null = customTargetColumn;
+
+  if (targetIndex === -1) {
+    const targetSelection = selectTargetColumn(headers, body, filename);
+    targetIndex = targetSelection.index;
+    targetHeader = targetSelection.header;
+    if (customTargetColumn) {
+      warnings.push(`HEDEF_KOLON_BULUNAMADI: "${customTargetColumn}" kolonu veride yok; "${targetHeader ?? 'bilinmiyor'}" kolonu kullanıldı.`);
+    }
+  }
+
+  if (targetIndex === -1) {
+    return {
+      engine: 'builtin' as const,
+      dataset_type: 'unknown',
+      target_column: null,
+      feature_columns: headers,
+      forecast: null,
+      anomalies: { model: 'Analiz yapılmadı', metrics: { count: 0 }, data: [] },
+      segments: { model: 'Analiz yapılmadı', metrics: { groupCount: 0 }, data: [] },
+      warnings: [...warnings, 'SAYISAL_KOLON_YOK: Veri setinde analiz edilebilecek sayısal bir kolon bulunamadı.']
+    };
+  }
+
+  const dateSelection = pickDateColumn(headers, body);
+  let series: SeriesPoint[] = [];
+
+  // Hedef kolonun sayilari **kolon basina tek bir ayrac karariyla** cozulur.
+  // Deger bazinda karar vermek gercek veride felaketti: gunluk ciro serisinde
+  // uc ondalikli degerler binlik ayraci sanilip 1000 kat sisiyor, MAE 3.700
+  // yerine 1.208.137 cikiyordu. Kanit kolonun icinde (dort ondalikli komsu
+  // degerlerde) zaten vardi.
+  const targetValues = columnToNumbers(body.map((row) => row[targetIndex] ?? ''));
+
+  if (dateSelection.index >= 0) {
+    // Aynı güne düşen kayıtlar birleştirilir. Tutar/adet gibi ölçüler toplanır;
+    // fiyat, oran, skor gibi ölçüler ortalanır — bir günde iki fiyatın toplamı
+    // anlamsız olurdu.
+    const dailyGroups = new Map<string, { date: Date; values: number[] }>();
+    const dateOrder = inferDateOrder(body.map((row) => row[dateSelection.index] ?? ''));
+    body.forEach((row, rowIndex) => {
+      const actual = targetValues[rowIndex] ?? null;
+      const parsedDate = parseDateWithOrder(row[dateSelection.index], dateOrder);
+      if (actual !== null && parsedDate !== null) {
+        const key = formatDateOnly(parsedDate);
+        const current = dailyGroups.get(key) ?? { date: parsedDate, values: [] };
+        current.values.push(actual);
+        dailyGroups.set(key, current);
+      }
+    });
+    const label = targetHeader ? normalizeLabel(targetHeader) : "";
+    const useAverage = /fiyat|price|skor|score|oran|rate|memnuniyet|derece/.test(label);
+    series = Array.from(dailyGroups.values())
+      .map((group) => ({
+        row: formatDateOnly(group.date),
+        actual: Math.round((useAverage
+          ? group.values.reduce((sum, value) => sum + value, 0) / group.values.length
+          : group.values.reduce((sum, value) => sum + value, 0)) * 100) / 100,
+        date: group.date
+      }))
+      .sort((left, right) => left.date.getTime() - right.date.getTime());
+  } else {
+    // Tarih kolonu yoksa satır sırası kullanılır. Sıfır değerler **atılmaz**:
+    // satışın sıfır olduğu bir dönem, veri eksikliği değil bilgidir.
+    series = body
+      .map((_row, index) => ({ row: `Dönem ${index + 1}`, actual: targetValues[index] ?? null }))
+      .filter((point): point is { row: string; actual: number } => point.actual !== null);
+    warnings.push('TARIH_KOLONU_YOK: Tarih kolonu bulunamadığı için seri satır sırasına göre kuruldu; mevsimsellik değerlendirilemedi.');
+  }
+
+  const forecast = buildValidatedForecast(series, periods);
+  const anomalies = detectAnomalies(series);
+  const segments = buildSegments(series.map((point) => point.actual));
+
+  return {
+    engine: 'builtin' as const,
+    dataset_type: dateSelection.index >= 0 ? "time_series" : "transactional",
+    target_column: targetHeader,
+    feature_columns: headers.filter((header) => header !== targetHeader),
+    forecast: forecast.metrics === null && forecast.data.length === 0 ? null : {
+      model: forecast.model,
+      confidence: forecast.confidence,
+      target_column: targetHeader,
+      metrics: forecast.metrics,
+      data: forecast.data
+    },
+    anomalies: {
+      model: anomalies.model,
+      metrics: { count: anomalies.points.length, method: anomalies.method },
+      data: anomalies.points
+    },
+    segments: {
+      model: segments.model,
+      metrics: { groupCount: segments.groups.length },
+      data: segments.groups
+    },
+    warnings: [...warnings, ...forecast.warnings, ...anomalies.warnings, ...segments.warnings]
+  };
+}

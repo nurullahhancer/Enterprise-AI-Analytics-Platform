@@ -39,10 +39,11 @@ secrets/
 # Large binaries and archives
 public/downloads/*.zip
 public/downloads/*.apk
+_sync/
+_to_delete/
 
 # Python virtual environment and caches
 __pycache__/
 *.pyc
 .venv/
 venv/
-

@@ -16,7 +16,8 @@
     "android:apk": "npm run cap:sync && cd android && ./gradlew assembleDebug",
     "android:apk:publish": "npm run android:apk && mkdir -p public/downloads dist/downloads && cp android/app/build/outputs/apk/debug/app-debug.apk public/downloads/reai-asistani-latest.apk && cp android/app/build/outputs/apk/debug/app-debug.apk dist/downloads/reai-asistani-latest.apk",
     "db:migrate:postgres": "tsx scripts/migrate-sqlite-to-postgres.ts",
-    "test": "NODE_ENV=test DB_PATH=:memory: DATABASE_URL= DOTENV_CONFIG_PATH=/dev/null ML_INTERNAL_API_KEY=ci-ml-key-9F4k2L8m7Q1v6Z3p5R0x8N2w vitest run"
+    "test": "NODE_ENV=test DB_PATH=:memory: DATABASE_URL= DOTENV_CONFIG_PATH=/dev/null ML_INTERNAL_API_KEY=ci-ml-key-9F4k2L8m7Q1v6Z3p5R0x8N2w vitest run",
+    "rag:backfill": "tsx scripts/backfill-document-embeddings.ts"
   },
   "dependencies": {
     "@capacitor/core": "^8.4.1",

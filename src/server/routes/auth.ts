@@ -26,7 +26,7 @@ import logger from '../../lib/logger';
 import { appLink, isEmailConfigured, sendTransactionalEmail } from '../../lib/email';
 import { createOpaqueToken, hashOpaqueToken } from '../../lib/securityTokens';
 import { acceptInvitation, consumeAuthActionToken, createAuthActionToken, getInvitationByHash } from '../../lib/saasDb';
-import { issueRefreshToken, revokeRefreshTokensForUser, rotateRefreshToken } from '../../lib/refreshTokens';
+import { issueRefreshToken, revokeRefreshTokenFamily, revokeRefreshTokensForUser, rotateRefreshToken } from '../../lib/refreshTokens';
 import {
   clearSessionCookie,
   refreshTokenFromRequest,
@@ -34,6 +34,7 @@ import {
   setSessionCookie,
   shouldReturnBearerToken
 } from '../../lib/session';
+import { isTestRuntime } from '../../lib/testRuntime';
 
 const router = Router();
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -41,11 +42,27 @@ type AttemptEntry = { count: number; resetAt: number };
 const emailLoginAttempts = new Map<string, AttemptEntry>();
 const ipLoginAttempts = new Map<string, AttemptEntry>();
 const emailActionAttempts = new Map<string, AttemptEntry>();
+const accountLoginAttempts = new Map<string, AttemptEntry>();
+const accountActionAttempts = new Map<string, AttemptEntry>();
 const DUMMY_PASSWORD_HASH = hashPassword('not-a-real-user-password');
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const EMAIL_LOGIN_LIMIT = 5;
 const EMAIL_ACTION_LIMIT = 5;
 const EMAIL_ACTION_WINDOW_MS = 60 * 60_000;
+/**
+ * Hesap bazlı tavanlar: IP'den **bağımsız** sayılır.
+ *
+ * Önceki sürümde hem giriş hem e-posta eylemi sayaçları `IP:e-posta` ile
+ * anahtarlanıyordu. Sonuç: 200 IP'li bir havuzla bir hesaba 200 × 5 = 1000
+ * parola denenebiliyordu; hesap hiçbir noktada kilitlenmiyordu. Aynı boşluk
+ * şifre sıfırlama akışında daha da kötüydü — `createAuthActionToken` her yeni
+ * istekte önceki token'ları geçersiz kıldığı için saldırgan, kurbanın kendi
+ * sıfırlama bağlantısını sürekli bozabiliyordu.
+ *
+ * IP başına sayaç hızlı saldırıyı, hesap başına sayaç dağıtık saldırıyı keser.
+ */
+const ACCOUNT_LOGIN_LIMIT = 20;
+const ACCOUNT_ACTION_LIMIT = 10;
 const MAX_ATTEMPT_KEYS = 10_000;
 
 function actorReference(email: string): string {
@@ -53,7 +70,7 @@ function actorReference(email: string): string {
 }
 
 function registrationEnabled(): boolean {
-  return process.env.NODE_ENV === 'test' || process.env.ALLOW_PUBLIC_REGISTRATION === 'true';
+  return isTestRuntime() || process.env.ALLOW_PUBLIC_REGISTRATION === 'true';
 }
 
 function validPassword(password: unknown): password is string {
@@ -102,9 +119,15 @@ function recordAttempt(store: Map<string, AttemptEntry>, key: string, windowMs =
 }
 
 function allowEmailAction(req: AuthenticatedRequest, purpose: string, email: string): boolean {
-  const key = `${purpose}:${clientIp(req)}:${actorReference(email || 'invalid')}`;
-  if (isRateLimited(emailActionAttempts, key, EMAIL_ACTION_LIMIT)) return false;
-  recordAttempt(emailActionAttempts, key, EMAIL_ACTION_WINDOW_MS);
+  const actor = actorReference(email || 'invalid');
+  const perIpKey = `${purpose}:${clientIp(req)}:${actor}`;
+  // Hesap anahtarı IP içermez: dağıtık istek seliyle kurbanın kurtarma
+  // akışını bozmak (ve gelen kutusunu doldurmak) böylece engellenir.
+  const perAccountKey = `${purpose}:${actor}`;
+  if (isRateLimited(emailActionAttempts, perIpKey, EMAIL_ACTION_LIMIT)) return false;
+  if (isRateLimited(accountActionAttempts, perAccountKey, ACCOUNT_ACTION_LIMIT)) return false;
+  recordAttempt(emailActionAttempts, perIpKey, EMAIL_ACTION_WINDOW_MS);
+  recordAttempt(accountActionAttempts, perAccountKey, EMAIL_ACTION_WINDOW_MS);
   return true;
 }
 
@@ -139,16 +162,20 @@ router.post('/register', async (req: AuthenticatedRequest, res: Response, next: 
     const invitation = typeof invitationToken === 'string' && invitationToken.length >= 30
       ? await getInvitationByHash(hashOpaqueToken(invitationToken))
       : null;
-    if (!registrationEnabled() && (!invitation || invitation.email !== normalizedEmail)) {
-      return res.status(403).json({ error: { code: 'REGISTRATION_DISABLED', message: 'Yeni kullanıcı kaydı yalnızca geçerli bir ekip davetiyle yapılabilir.' } });
-    }
-    if (invitationToken && (!invitation || invitation.email !== normalizedEmail || new Date(invitation.expires_at).getTime() <= Date.now())) {
-      return res.status(400).json({ error: { code: 'INVALID_INVITATION', message: 'Davet geçersiz, süresi dolmuş veya farklı bir e-posta adresine ait.' } });
-    }
 
-    if (await findUserByEmail(normalizedEmail))
-      return res.status(409).json({ error: { code: 'USER_EXISTS', message: 'Bu e-posta ile kayıtlı kullanıcı var.' } });
-
+    /**
+     * İlk yönetici kaydı, "kayıt kapalı" kapısından **önce** değerlendirilir.
+     *
+     * Ölçüldü: üretim varsayılanında (`ALLOW_PUBLIC_REGISTRATION` kapalı) bu
+     * kontrol bootstrap bloğundan önce çalışıyor ve 403 dönüyordu. Sonuç:
+     * kapalı bir kuruluma ilk yönetici **hiçbir şekilde** kaydolamıyordu —
+     * davet gönderecek kimse olmadığı için sistem kendini kilitliyordu.
+     *
+     * Kapının açılması iki koşula birden bağlıdır: e-posta
+     * `BOOTSTRAP_ADMIN_EMAIL` ile birebir aynı olmalı ve en az 32 karakterlik
+     * `BOOTSTRAP_ADMIN_TOKEN` sabit zamanlı karşılaştırmayı geçmelidir.
+     * Token yanlışsa ya da yapılandırılmamışsa kayıt yine reddedilir.
+     */
     const bootstrapEmail = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
     const wantsBootstrapAdmin = Boolean(bootstrapEmail && normalizedEmail === bootstrapEmail);
     if (wantsBootstrapAdmin) {
@@ -161,6 +188,17 @@ router.post('/register', async (req: AuthenticatedRequest, res: Response, next: 
         return res.status(403).json({ error: { code: 'INVALID_BOOTSTRAP_TOKEN', message: 'İlk yönetici kaydı yetkilendirilemedi.' } });
       }
     }
+
+    if (!registrationEnabled() && !wantsBootstrapAdmin && (!invitation || invitation.email !== normalizedEmail)) {
+      return res.status(403).json({ error: { code: 'REGISTRATION_DISABLED', message: 'Yeni kullanıcı kaydı yalnızca geçerli bir ekip davetiyle yapılabilir.' } });
+    }
+    if (invitationToken && (!invitation || invitation.email !== normalizedEmail || new Date(invitation.expires_at).getTime() <= Date.now())) {
+      return res.status(400).json({ error: { code: 'INVALID_INVITATION', message: 'Davet geçersiz, süresi dolmuş veya farklı bir e-posta adresine ait.' } });
+    }
+
+    if (await findUserByEmail(normalizedEmail))
+      return res.status(409).json({ error: { code: 'USER_EXISTS', message: 'Bu e-posta ile kayıtlı kullanıcı var.' } });
+
     const requiresVerification = process.env.REQUIRE_EMAIL_VERIFICATION === 'true';
     if (requiresVerification && !isEmailConfigured()) {
       return res.status(503).json({ error: { code: 'EMAIL_NOT_CONFIGURED', message: 'E-posta doğrulama servisi henüz yapılandırılmadı.' } });
@@ -273,8 +311,9 @@ router.post('/reset-password', async (req: AuthenticatedRequest, res: Response, 
     if (!validPassword(password)) return res.status(400).json({ error: { code: 'WEAK_PASSWORD', message: 'Şifre en az 12 karakter olmalı ve harf ile rakam içermelidir.' } });
     const email = await consumeAuthActionToken(hashOpaqueToken(token), 'reset_password');
     if (!email) return res.status(400).json({ error: { code: 'INVALID_TOKEN', message: 'Şifre yenileme bağlantısı geçersiz veya süresi dolmuş.' } });
+    // `replacePassword` şifre yazımını ve yenileme token'larının iptalini tek
+    // işlemde yapar; arada süreç düşse bile yarım kalmış bir durum oluşmaz.
     await replacePassword(email, await hashPassword(password));
-    await revokeRefreshTokensForUser(email);
     clearSessionCookie(res);
     res.json({ success: true, message: 'Şifreniz yenilendi. Yeni şifrenizle giriş yapabilirsiniz.' });
   } catch (error) { next(error); }
@@ -288,6 +327,20 @@ router.post('/refresh', async (req: AuthenticatedRequest, res: Response, next: N
       return res.status(401).json({ error: { code: 'INVALID_REFRESH_TOKEN', message: 'Oturum yenileme kodu geçersiz.' } });
     }
     const rotated = await rotateRefreshToken(presented);
+
+    // Eşzamanlılık yarışı: başka bir sekme/istek aynı token'ı saniyeler önce
+    // yeniledi ve ardıl token hâlâ geçerli. Oturum kapatılmaz; çerezler
+    // olduğu gibi bırakılır ve istemciye "tekrar dene" denir.
+    if (rotated.status === 'raced') {
+      res.setHeader('Retry-After', '1');
+      return res.status(409).json({
+        error: {
+          code: 'REFRESH_IN_PROGRESS',
+          message: 'Oturum yenileme zaten sürüyor; lütfen isteği tekrarlayın.'
+        }
+      });
+    }
+
     if (rotated.status !== 'rotated') {
       clearSessionCookie(res);
       return res.status(401).json({
@@ -327,10 +380,13 @@ router.post('/login', async (req: AuthenticatedRequest, res: Response, next: Nex
 
     const ipKey = clientIp(req);
     const attemptKey = `${ipKey}:${normalizedEmail}`;
+    const accountKey = actorReference(normalizedEmail);
     cleanupAttempts(ipLoginAttempts, Date.now());
     cleanupAttempts(emailLoginAttempts, Date.now());
+    cleanupAttempts(accountLoginAttempts, Date.now());
     if (isRateLimited(ipLoginAttempts, ipKey, configuredIpLoginLimit()) ||
-        isRateLimited(emailLoginAttempts, attemptKey, EMAIL_LOGIN_LIMIT)) {
+        isRateLimited(emailLoginAttempts, attemptKey, EMAIL_LOGIN_LIMIT) ||
+        isRateLimited(accountLoginAttempts, accountKey, ACCOUNT_LOGIN_LIMIT)) {
       res.setHeader('Retry-After', '900');
       return res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Çok fazla hatalı deneme yapıldı. Lütfen daha sonra tekrar deneyin.' } });
     }
@@ -341,6 +397,7 @@ router.post('/login', async (req: AuthenticatedRequest, res: Response, next: Nex
     const passwordIsValid = await verifyPassword(password, user?.password_hash ?? await DUMMY_PASSWORD_HASH);
     if (!user || !passwordIsValid) {
       recordAttempt(emailLoginAttempts, attemptKey);
+      recordAttempt(accountLoginAttempts, accountKey);
       ipReservation = null; // Failed attempts intentionally retain the IP reservation.
       return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'E-posta veya şifre hatalı.' } });
     }
@@ -396,9 +453,25 @@ router.get('/me', authenticateJWT, async (req: AuthenticatedRequest, res: Respon
 router.post('/logout', authenticateJWT, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
     const email = req.user!.email;
-    await revokeRefreshTokensForUser(email);
-    await revokeUserTokens(email);
-    await addAuditLog(req.organization!.organization_id, 'User Logout', 'Kullanıcı oturumunu sonlandırdı.', req.ip, email)
+    // Varsayılan çıkış YALNIZCA bu cihazı kapatır. `token_version` artırmak
+    // kullanıcının tüm cihazlarındaki erişim token'larını da geçersiz kılardı;
+    // telefondan çıkan kişi masaüstünden de düşüyordu.
+    const allDevices = req.body?.allDevices === true || req.query.allDevices === '1';
+    const currentRefresh = refreshTokenFromRequest(req);
+
+    if (allDevices) {
+      await revokeRefreshTokensForUser(email);
+      await revokeUserTokens(email);
+    } else if (currentRefresh) {
+      await revokeRefreshTokenFamily(currentRefresh);
+    } else {
+      // Yenileme çerezi yoksa hangi zincirin kapatılacağı bilinemez; güvenli
+      // taraf tüm zincirleri kapatmaktır.
+      await revokeRefreshTokensForUser(email);
+      await revokeUserTokens(email);
+    }
+
+    await addAuditLog(req.organization!.organization_id, 'User Logout', allDevices ? 'Kullanıcı tüm cihazlardan çıkış yaptı.' : 'Kullanıcı bu cihazdan çıkış yaptı.', req.ip, email)
       .catch(() => logger.warn('Çıkış audit kaydı yazılamadı.'));
     clearSessionCookie(res);
     logger.info('Kullanıcı çıkışı başarılı.', { actor: actorReference(email) });
@@ -429,10 +502,11 @@ router.put('/user', authenticateJWT, async (req: AuthenticatedRequest, res: Resp
       passwordHash = await hashPassword(password);
     }
 
+    // Şifre değiştiyse `updateUser` yazımı ve tüm yenileme token'larının
+    // iptalini tek işlemde yapar.
     await updateUser(email, normalizedName, passwordHash);
     const updated = (await findUserByEmail(email))!;
     const token = passwordHash ? generateToken(updated.email, updated.token_version) : undefined;
-    if (passwordHash) await revokeRefreshTokensForUser(email);
     // Re-issue only after revoking the old token families so the current
     // password-change session remains usable while every other session ends.
     const replacementRefresh = passwordHash ? await issueRefreshToken(updated.email) : undefined;

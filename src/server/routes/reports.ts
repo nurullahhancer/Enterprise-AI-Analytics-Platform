@@ -1,6 +1,6 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from '../index';
-import { getCombinedUserDataset } from '../datasets/combined';
+import { analysisScopeError, getCombinedUserDataset } from '../datasets/combined';
 import {
   buildAutomaticInsights,
   buildDataProfile,
@@ -76,9 +76,7 @@ router.get('/download', async (req: AuthenticatedRequest, res: Response, next: N
     }
     const dataset = await getCombinedUserDataset(req.organization!.organization_id);
     if (!dataset) {
-      return res.status(404).json({
-        error: { code: 'NO_DATASET', message: 'Rapor oluşturmak için önce veri yükleyin.' }
-      });
+      return res.status(404).json({ error: await analysisScopeError(req.organization!.organization_id) });
     }
 
     if (type === 'insights') {
@@ -102,7 +100,8 @@ router.get('/download', async (req: AuthenticatedRequest, res: Response, next: N
         { metric: 'Dosyalar', value: dataset.filenames.join(', ') },
         { metric: 'Toplam Deger', value: summary.totalRevenue },
         { metric: 'Toplam Maliyet', value: summary.totalCost },
-        { metric: 'Risk / Kayip Orani', value: `${summary.churnRate.toFixed(1)}%` },
+        { metric: 'Müşteri Kayıp Oranı', value: summary.churnRate !== null ? `${summary.churnRate.toFixed(1)}%` : 'Hesaplanamadı / Veri yok' },
+        { metric: 'İade Oranı', value: summary.returnRate !== null ? `${summary.returnRate.toFixed(1)}%` : 'Hesaplanamadı / Veri yok' },
         { metric: 'Brut Kar Orani', value: `${summary.grossMargin.toFixed(1)}%` },
         { metric: 'Satir Sayisi', value: summary.rowCount },
         { metric: 'Kolon Sayisi', value: summary.columnCount }
@@ -111,18 +110,28 @@ router.get('/download', async (req: AuthenticatedRequest, res: Response, next: N
 
     if (type === 'prediction') {
       const forecast = buildMlForecast(dataset.file_content, dataset.filename);
+      // İndirilen rapor çoğu zaman başkasına gösterilir (muhasebeci, ortak,
+      // banka). Sayının ne olduğu ve neyin garantisi olmadığı **dosyanın
+      // içinde** yazmalı; ekranda kalan bir uyarı raporla birlikte gitmez.
       const rows: Array<{ metric: string; value: string | number }> = [
+        { metric: 'Degerlendirme', value: forecast.readiness.headline },
         { metric: 'Hedef Kolon', value: forecast.targetColumn || 'Sayısal hedef bulunamadı' },
+        { metric: 'Zaman Ekseni', value: forecast.readiness.dateColumn || 'Tarih kolonu yok; satır sırası kullanıldı' },
+        { metric: 'Gecmis Nokta Sayisi', value: `${forecast.readiness.timePoints} nokta (${forecast.readiness.periodLabel} bazinda)` },
         { metric: 'Model', value: forecast.model },
-        { metric: 'Eğitim Satırı', value: forecast.trainRows },
-        { metric: 'Test Satırı', value: forecast.testRows },
-        { metric: 'Heuristik Uyum Skoru', value: `${forecast.accuracy.toFixed(1)}%` },
-        { metric: 'Skor Türü', value: 'Eğitim verisi uyumu; holdout doğruluğu değildir' },
+        { metric: 'Gecmise Uyum', value: `${forecast.accuracy.toFixed(1)}%` },
+        { metric: 'Bu Oran Nedir', value: 'Gecmis verideki dalgalanmaya uyum olcusudur; gelecekteki isabet orani DEGILDIR.' },
         { metric: 'MAE', value: forecast.metrics.mae },
         { metric: 'RMSE', value: forecast.metrics.rmse },
         { metric: 'R²', value: forecast.metrics.r2 },
         { metric: 'Anomali Sayısı', value: forecast.anomalies.length }
       ];
+      forecast.readiness.requirements.forEach((madde, index) => {
+        rows.push({ metric: `Dikkat ${index + 1}`, value: madde });
+      });
+      forecast.readiness.caveats.forEach((madde, index) => {
+        rows.push({ metric: `Sinir ${index + 1}`, value: madde });
+      });
       forecast.forecast.slice(0, 24).forEach((point) => {
         rows.push({ metric: `Tahmin ${point.row}`, value: point.predicted });
       });

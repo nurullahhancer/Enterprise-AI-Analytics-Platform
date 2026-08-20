@@ -64,7 +64,68 @@ async function validateUrl(rawUrl: string): Promise<{ url: URL; address: string;
   return { url, address: selected.address, family: selected.family as 4 | 6 };
 }
 
+export interface SafeRequestOptions {
+  method?: 'GET' | 'POST';
+  /**
+   * Ek istek başlıkları (ör. Authorization). Değerler asla loglanmaz; hata
+   * mesajlarına da taşınmaz.
+   */
+  headers?: Record<string, string>;
+  body?: string;
+  contentType?: string;
+  signal?: AbortSignal;
+}
+
+const ALLOWED_METHODS = new Set(['GET', 'POST']);
+const MAX_HEADER_COUNT = 20;
+const MAX_HEADER_VALUE_LENGTH = 4_096;
+
+/**
+ * `fetchPublicJson`'ın kimlik doğrulamalı sürümü.
+ *
+ * SSRF korumalarının tamamı aynen korunur: host izin listesi, özel ağ
+ * reddi, yönlendirme yasağı, boyut ve süre sınırları. Tek fark, isteğe
+ * başlık/gövde eklenebilmesidir — bulut muhasebe API'leri kimlik doğrulaması
+ * olmadan erişilemediği için bu yetenek zorunludur.
+ */
+export async function fetchPublicJsonWithOptions(rawUrl: string, options: SafeRequestOptions = {}): Promise<unknown> {
+  const method = options.method ?? 'GET';
+  if (!ALLOWED_METHODS.has(method)) throw new Error('Yalnızca GET ve POST istekleri desteklenir.');
+
+  const extraHeaders: Record<string, string> = {};
+  const entries = Object.entries(options.headers || {});
+  if (entries.length > MAX_HEADER_COUNT) throw new Error('Çok fazla istek başlığı tanımlandı.');
+  for (const [name, value] of entries) {
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(name)) throw new Error('Geçersiz istek başlığı adı.');
+    // Başlık enjeksiyonuna karşı: satır sonu içeren değer kabul edilmez.
+    if (typeof value !== 'string' || /[\r\n\0]/.test(value) || value.length > MAX_HEADER_VALUE_LENGTH) {
+      throw new Error('Geçersiz istek başlığı değeri.');
+    }
+    extraHeaders[name] = value;
+  }
+
+  return requestJson(rawUrl, {
+    method,
+    headers: extraHeaders,
+    body: options.body,
+    contentType: options.contentType,
+    signal: options.signal
+  });
+}
+
 export async function fetchPublicJson(rawUrl: string, signal?: AbortSignal): Promise<unknown> {
+  return requestJson(rawUrl, { method: 'GET', headers: {}, signal });
+}
+
+interface InternalRequest {
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  body?: string;
+  contentType?: string;
+  signal?: AbortSignal;
+}
+
+async function requestJson(rawUrl: string, options: InternalRequest): Promise<unknown> {
   const { url, address, family } = await validateUrl(rawUrl);
   const transport = url.protocol === 'https:' ? https : http;
 
@@ -74,9 +135,18 @@ export async function fetchPublicJson(rawUrl: string, signal?: AbortSignal): Pro
       hostname: url.hostname,
       port: url.port || undefined,
       path: `${url.pathname}${url.search}`,
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal,
+      method: options.method,
+      headers: {
+        Accept: 'application/json',
+        ...options.headers,
+        ...(options.body !== undefined
+          ? {
+              'Content-Type': options.contentType || 'application/json',
+              'Content-Length': String(Buffer.byteLength(options.body))
+            }
+          : {})
+      },
+      signal: options.signal,
       servername: net.isIP(url.hostname) ? undefined : url.hostname,
       lookup: (_hostname, _options, callback) => callback(null, address, family)
     }, (response) => {
@@ -122,7 +192,7 @@ export async function fetchPublicJson(rawUrl: string, signal?: AbortSignal): Pro
 
     request.setTimeout(REQUEST_TIMEOUT_MS, () => request.destroy(new Error('REST isteği zaman aşımına uğradı.')));
     request.on('error', reject);
-    request.end();
+    request.end(options.body !== undefined ? options.body : undefined);
   });
 
   try {

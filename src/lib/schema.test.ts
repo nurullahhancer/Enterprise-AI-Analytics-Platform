@@ -29,6 +29,18 @@ describe('transactional schema migration', () => {
       'organization_id', 'retention_enabled', 'retention_days', 'last_applied_at'
     ]));
 
+    const documentColumns = await database.all<{ name: string }>('PRAGMA table_info(user_documents)');
+    expect(documentColumns.map((column) => column.name)).toEqual(expect.arrayContaining([
+      'embedding_model', 'indexed_at', 'index_error'
+    ]));
+    const chunkColumns = await database.all<{ name: string }>('PRAGMA table_info(document_chunks)');
+    expect(chunkColumns.map((column) => column.name)).toEqual(expect.arrayContaining([
+      'organization_id', 'document_id', 'chunk_index', 'content',
+      'char_start', 'char_end', 'token_estimate', 'embedding_model', 'embedding_dim', 'embedding'
+    ]));
+    const chunkIndexes = await database.all<{ name: string }>('PRAGMA index_list(document_chunks)');
+    expect(chunkIndexes.map((index) => index.name)).toContain('idx_document_chunks_document');
+
     const indexes = await database.all<{ name: string }>('PRAGMA index_list(user_connections)');
     expect(indexes.map((index) => index.name)).toContain('idx_connections_sync_lease');
     for (const table of ['user_usage_counters', 'organization_ai_settings', 'organization_ai_credit_wallet', 'usage_bonus_allocations', 'usage_threshold_events', 'ai_credit_purchases']) {

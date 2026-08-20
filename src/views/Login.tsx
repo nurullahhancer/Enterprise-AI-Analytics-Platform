@@ -57,6 +57,53 @@ export default function Login({ onLogin }: LoginProps) {
     if (passwordReset) setResetToken(passwordReset);
   }, []);
 
+  /**
+   * Girişi yapıp oturumu açar. Hem giriş formundan hem de kayıttan hemen sonra
+   * çağrılır: kullanıcıyı yeni oluşturduğu hesaba tekrar el ile giriş yapmaya
+   * zorlamak, hunideki en kırılgan anda gereksiz bir sürtünmedir.
+   *
+   * Ayrı bir "kayıt sonrası oturum" yolu **açmıyoruz**: aynı `/api/login` ucu
+   * kullanılır, yani şifre doğrulaması, oran sınırı ve e-posta doğrulama
+   * zorunluluğu aynen işler. Doğrulama gerekiyorsa sunucu girişi reddeder ve
+   * kullanıcı bilgilendirme mesajını görür.
+   */
+  const signIn = async (emailValue: string, passwordValue: string, organizationHint?: string): Promise<boolean> => {
+    const targetOrganization = organizationHint || preferredOrganizationId;
+    const response = await apiFetch(getApiUrl('/api/login'), {
+      method: 'POST',
+      headers: { ...jsonHeaders(), ...(targetOrganization ? { 'X-Organization-Id': targetOrganization } : {}) },
+      body: JSON.stringify({ email: emailValue, password: passwordValue }),
+    });
+    const data = await response.json();
+
+    if (!response.ok || !data.user) {
+      setErrorMsg(data.error?.message || 'E-posta veya şifre hatalı.');
+      return false;
+    }
+
+    storeAuthTokens(data);
+    const organizationId = data.organization?.organization_id || data.user?.tenantId;
+    if (organizationId) localStorage.setItem('reai_organization_id', organizationId);
+
+    if (invitationToken) {
+      const accepted = await apiFetch(getApiUrl('/api/saas/invitations/accept'), {
+        method: 'POST',
+        headers: { ...jsonHeaders(), ...authHeaders() },
+        body: JSON.stringify({ token: invitationToken })
+      });
+      const acceptedData = await accepted.json().catch(() => null);
+      if (!accepted.ok) {
+        setErrorMsg(acceptedData?.error?.message || 'Ekip daveti kabul edilemedi.');
+        return false;
+      }
+      if (acceptedData.organizationId) localStorage.setItem('reai_organization_id', acceptedData.organizationId);
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    onLogin(data.user);
+    return true;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
@@ -104,8 +151,16 @@ export default function Login({ onLogin }: LoginProps) {
         const data = await response.json();
 
         if (response.ok) {
-          setSuccessMsg(data.message || 'Kayıt başarılı! Şimdi giriş yapabilirsiniz.');
           if (data.organizationId) setPreferredOrganizationId(String(data.organizationId));
+
+          // E-posta doğrulaması zorunlu değilse kullanıcı doğrudan içeri alınır.
+          // Zorunluysa giriş denenmez; kullanıcı doğrulama mesajını görür.
+          if (!data.verificationRequired) {
+            const signedIn = await signIn(userEmail, password, data.organizationId ? String(data.organizationId) : undefined);
+            if (signedIn) return;
+          }
+
+          setSuccessMsg(data.message || 'Kayıt başarılı! Şimdi giriş yapabilirsiniz.');
           if (invitationToken) {
             setInvitationToken('');
             window.history.replaceState({}, '', window.location.pathname);
@@ -117,35 +172,7 @@ export default function Login({ onLogin }: LoginProps) {
           setErrorMsg(data.error?.message || 'Kayıt sırasında bir hata oluştu.');
         }
       } else {
-        const response = await apiFetch(getApiUrl('/api/login'), {
-          method: 'POST',
-          headers: { ...jsonHeaders(), ...(preferredOrganizationId ? { 'X-Organization-Id': preferredOrganizationId } : {}) },
-          body: JSON.stringify({ email: userEmail, password }),
-        });
-        const data = await response.json();
-        
-        if (response.ok && data.user) {
-          storeAuthTokens(data);
-          const organizationId = data.organization?.organization_id || data.user?.tenantId;
-          if (organizationId) localStorage.setItem('reai_organization_id', organizationId);
-          if (invitationToken) {
-            const accepted = await apiFetch(getApiUrl('/api/saas/invitations/accept'), {
-              method: 'POST',
-              headers: { ...jsonHeaders(), ...authHeaders() },
-              body: JSON.stringify({ token: invitationToken })
-            });
-            const acceptedData = await accepted.json().catch(() => null);
-            if (!accepted.ok) {
-              setErrorMsg(acceptedData?.error?.message || 'Ekip daveti kabul edilemedi.');
-              return;
-            }
-            if (acceptedData.organizationId) localStorage.setItem('reai_organization_id', acceptedData.organizationId);
-            window.history.replaceState({}, '', window.location.pathname);
-          }
-          onLogin(data.user);
-        } else {
-          setErrorMsg(data.error?.message || 'E-posta veya şifre hatalı.');
-        }
+        await signIn(userEmail, password);
       }
     } catch (err) {
       setErrorMsg('Sunucuya bağlanılamadı. Lütfen internetinizi kontrol edin.');
@@ -167,6 +194,16 @@ export default function Login({ onLogin }: LoginProps) {
         </h2>
         <p className="mt-1 text-xs text-slate-400">
           Kurumsal Veri & Analiz Yönetimi
+        </p>
+        {/*
+          İlk ekran doğrudan giriş formuydu; ürünün ne yaptığını söyleyen tek
+          satır yoktu. Satın alma kararı burada başlıyor, bu yüzden ne
+          yaptığımızı ve neyi vaat etmediğimizi açıkça yazıyoruz.
+        */}
+        <p className="mx-auto mt-3 max-w-xs text-xs leading-5 text-slate-500">
+          Satış, muhasebe ve stok dosyalarınızı yükleyin; sistem türünü tanır,
+          ciro–maliyet–KDV hesaplarını çıkarır ve hesaplayamadığı her metriği
+          nedeniyle birlikte söyler.
         </p>
       </div>
 

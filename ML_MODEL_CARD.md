@@ -25,6 +25,23 @@ Forecast intervals are derived from out-of-sample residual behavior. Negative fo
 
 `confidence` is a bounded quality indicator derived from validation evidence, sample size, drift, interval width and baseline comparison. It is not a probability that the forecast will be correct.
 
+## Built-in fallback engine
+
+When the FastAPI service is unreachable (network failure, timeout, 5xx, or missing internal key) the Node process runs a built-in engine (`src/server/ml/forecastEngine.ts`) so the product stays usable. This engine is deliberately simpler and its results are labelled: the response carries `engine: "builtin"` and a `YEDEK_MOTOR` warning, and both are persisted with the analysis run.
+
+The fallback follows the same evidence discipline as the service:
+
+- Metrics come from a **chronological hold-out** (last 20%, minimum 2 points) with rolling one-step-ahead evaluation on the test split; training never sees test observations.
+- Candidates are naive, drift, moving average, simple exponential smoothing (alpha tuned on train), linear trend and — where cadence and length allow — seasonal naive. Selection is by test RMSE.
+- A **naive baseline is always evaluated** and reported (`naive_rmse`, `skill_score`). A model that fails to beat it can never be graded `high` and is reported as such in `decision_support`.
+- R² is computed on the test split and **is not clipped**: a negative value means the model did worse than the test mean, and that is information the user is entitled to.
+- Prediction intervals come from the test-split residual spread and widen with horizon (`z·σ·√h`).
+- Series shorter than 8 points return `metrics: null` and `confidence: null` with a `DOGRULAMA_YOK` warning rather than an unvalidated accuracy claim; an empty series returns no forecast at all.
+- Anomalies use median/MAD modified z-scores (robust to masking by multiple outliers), falling back to classic z-scores only when MAD is zero, and the method used is reported.
+- Segmentation runs an actual 1-D k-means with quantile-seeded centroids (deterministic), rather than labelling quantile buckets as clustering.
+
+The fallback is **not** used when the service rejects the data itself (4xx): that failure surfaces to the caller and the reserved quota is refunded, because substituting a weaker engine would hide a real data problem.
+
 ## Reproducibility
 
 Randomized estimators use fixed seeds. Input hash, engine/model version, feature schema, selected candidate, metrics, warnings and persisted analysis result provide an audit trail. Dependency versions are pinned in `requirements.txt`.

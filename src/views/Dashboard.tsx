@@ -7,11 +7,15 @@ import {
   Activity, AlertTriangle, BarChart3, Brain, CalendarDays,
   CheckCircle2, ChevronDown, ChevronUp, Database, Download,
   Hash, KeyRound, Lightbulb, LineChart as LineIcon, PieChart,
-  Sparkles, Table2, Tags, TrendingUp, Type as TypeIcon, WalletCards
+  Sparkles, Table2, Tags, TrendingUp, Type as TypeIcon, WalletCards,
+  Layers, Users, ShieldAlert, Target, Boxes, Gauge, HeartHandshake,
+  ArrowUpRight, ArrowDownRight, Compass
 } from 'lucide-react';
 import { apiFetch, authHeaders, getApiUrl } from '../lib/api';
 import { downloadReport } from '../lib/reports';
 import { cn } from '../lib/utils';
+import type { ForecastTarget, SpecializedAnalysisResult } from '../types';
+import ErrorBoundary from '../components/ErrorBoundary';
 import AnalysisStudio from './AnalysisStudio';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -56,6 +60,9 @@ interface DynamicDashboardResponse {
     topComplaint: { topic: string; count: number; percentage: number } | null;
   };
   template?: { key: string; label: string; reason: string };
+  specializedAnalysis?: SpecializedAnalysisResult | null;
+  /** Sunucunun belirlediği tahmin hedefleri; ilk eleman önerilendir. */
+  forecastTargets?: ForecastTarget[];
   preference?: { order: string[]; hidden: string[]; updatedAt: string | null };
 }
 
@@ -81,7 +88,12 @@ const formatMoney = (v: number) =>
 const formatValue = (v: number, fmt?: string) =>
   fmt === 'currency' ? formatMoney(v) : fmt === 'percent' ? `${v.toFixed(1)}%` : new Intl.NumberFormat('tr-TR').format(v);
 
-const confidenceLabel = (v?: number) => `${Math.round((v ?? 0) * 100)}% heuristik uyum`;
+/**
+ * Bu sayı geçmiş veriye **uyum** ölçüsüdür; gelecekteki isabet oranı değildir.
+ * "Heuristik uyum" bir bakkala hiçbir şey anlatmıyordu; üstelik yanındaki
+ * yüzde işareti onu bir doğruluk oranı gibi gösteriyordu.
+ */
+const confidenceLabel = (v?: number) => `Geçmişe uyum %${Math.round((v ?? 0) * 100)}`;
 
 // ─── Widget Components ────────────────────────────────────────────────────────
 
@@ -505,6 +517,536 @@ function renderWidget(widget: DashboardWidget, isDark: boolean) {
   return <ProfileWidget widget={widget} isDark={isDark} />;
 }
 
+/**
+ * Hesaplanamayan bir metrik `null` gelir (0 DEĞİL — "maliyet kolonu yok" ile
+ * "maliyet sıfır" aynı şey değildir). Ekranda tire gösterip nedenini uyarı
+ * kutusunda anlatıyoruz. Doğrudan `.toLocaleString()` çağırmak, maliyet kolonu
+ * olmayan her satış faturası dosyasında sekmeyi çökertiyordu.
+ */
+const DASH = '—';
+const money = (value: number | null | undefined): string =>
+  typeof value === 'number' && Number.isFinite(value) ? `₺${value.toLocaleString('tr-TR')}` : DASH;
+const percent = (value: number | null | undefined): string =>
+  typeof value === 'number' && Number.isFinite(value) ? `%${value.toLocaleString('tr-TR')}` : DASH;
+
+const count = (value: number | null | undefined, suffix = ''): string =>
+  typeof value === 'number' && Number.isFinite(value)
+    ? `${value.toLocaleString('tr-TR')}${suffix}`
+    : DASH;
+
+/**
+ * Motorun hangi kolonları kullandığını ve neyi hesaplayamadığını gösterir.
+ *
+ * Bu şerit isteğe bağlı bir süs değil: motorlar artık eksik girdiyi
+ * uydurmuyor, `null` döndürüyor. Kullanıcı tirenin neden orada olduğunu
+ * göremezse "sistem çalışmıyor" diye okur.
+ */
+function EngineAuditStrip({
+  sourceColumns,
+  rowsAnalyzed,
+  rowsSkipped,
+  warnings
+}: {
+  sourceColumns: Record<string, string | null>;
+  rowsAnalyzed: number;
+  rowsSkipped: number;
+  warnings: string[];
+}) {
+  const used = Object.entries(sourceColumns).filter(([, column]) => Boolean(column));
+  if (used.length === 0 && warnings.length === 0) return null;
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-white/5">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-500 dark:text-slate-400">
+        <span>
+          <strong className="text-slate-700 dark:text-slate-200">{rowsAnalyzed.toLocaleString('tr-TR')}</strong> satır incelendi
+          {rowsSkipped > 0 && <> · <strong className="text-amber-600 dark:text-amber-400">{rowsSkipped.toLocaleString('tr-TR')}</strong> satır atlandı</>}
+        </span>
+        {used.map(([key, column]) => (
+          <span key={key}>{key}: <strong className="text-slate-700 dark:text-slate-200">{column}</strong></span>
+        ))}
+      </div>
+      {warnings.length > 0 && (
+        <ul className="mt-3 space-y-1 border-t border-slate-200 pt-3 dark:border-slate-800">
+          {warnings.map((warning) => (
+            <li key={warning} className="flex items-start gap-2 text-amber-700 dark:text-amber-400">
+              <span aria-hidden="true">•</span>
+              <span>{warning.replace(/^[A-ZÇĞİÖŞÜ_]+:\s*/, '')}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** Metrik kartı: değer yoksa tire ve isteğe bağlı kısa açıklama gösterir. */
+function MetricCard({ label, value, tone, hint }: { label: string; value: string; tone?: string; hint?: string }) {
+  const missing = value === DASH;
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{label}</p>
+      <p className={cn('mt-2 text-xl font-bold', missing ? 'text-slate-400 dark:text-slate-600' : (tone || 'text-slate-900 dark:text-white'))}>
+        {value}
+      </p>
+      {missing && hint && <p className="mt-1 text-[10px] leading-snug text-slate-400 dark:text-slate-500">{hint}</p>}
+    </div>
+  );
+}
+
+function SpecializedDashboardView({
+  analysis,
+  isDark,
+  isLoading
+}: {
+  analysis?: SpecializedAnalysisResult | null;
+  isDark: boolean;
+  isLoading?: boolean;
+}) {
+  if (!analysis) {
+    // Eskiden burada her koşulda "Hazırlanıyor..." yazıyordu; veri hiç
+    // gelmediğinde de dönen bir animasyon gösterip kullanıcıyı sonsuza kadar
+    // bekletiyordu. Artık yüklenme ile "sonuç yok" ayrı ayrı anlatılıyor.
+    if (isLoading) {
+      return (
+        <div className="flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 p-8 text-center dark:border-slate-800">
+          <Sparkles className="mb-3 h-10 w-10 text-indigo-500 animate-pulse" />
+          <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">Derin Alan Analitiği Hazırlanıyor</h3>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Veri setinin türü ve metrikleri işleniyor...</p>
+        </div>
+      );
+    }
+    return (
+      <div className="flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 p-8 text-center dark:border-slate-800">
+        <Sparkles className="mb-3 h-10 w-10 text-slate-400" />
+        <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">Henüz derin analiz yok</h3>
+        <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          Bu sekme için önce bir veri seti yüklemeniz gerekiyor. “Verilerim” ekranından CSV/Excel dosyanızı
+          yükleyin; tür otomatik tanınır ve alan analizi burada görünür.
+        </p>
+      </div>
+    );
+  }
+
+  const { rootCause, sales, financial, hr, inventory, operations, feedback } = analysis;
+  const hasDomainAnalysis = Boolean(sales || financial || hr || inventory || operations || feedback);
+
+  // Tür tanınmadıysa (generic_tabular) ve kök neden de çıkarılamadıysa ekran
+  // bomboş kalıyordu. Kullanıcıya sebebini ve ne yapabileceğini söylüyoruz.
+  if (!hasDomainAnalysis && !rootCause) {
+    return (
+      <div className="flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 p-8 text-center dark:border-slate-800">
+        <Sparkles className="mb-3 h-10 w-10 text-slate-400" />
+        <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">Bu veri seti için alan analizi çıkarılamadı</h3>
+        <p className="mt-1 max-w-lg text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          Derin alan analizi, veri setinin türü (satış, finans, stok, İK, operasyon, müşteri geri bildirimi)
+          tanındığında çalışır. Bu dosyada tanıdık kolonlar bulunamadı.
+          <span className="mt-2 block">
+            Yapabilecekleriniz: <strong>Verilerim → Türü Değiştir</strong> ile türü elle seçin, ya da kolon
+            başlıklarını anlamlı hâle getirip (ör. “tutar”, “tarih”, “müşteri”) dosyayı yeniden yükleyin.
+            Diğer sekmeler — Genel Özet ve Gelecek Tahmini — bu veriyle çalışmaya devam eder.
+          </span>
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* 1. Root Cause Analysis Banner */}
+      {rootCause && (
+        <section className="overflow-hidden rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-950/70 via-slate-900 to-slate-900 p-6 shadow-sm dark:border-indigo-800/40">
+          <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between border-b border-white/10 pb-5">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-md">
+                <Compass className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-400">Otomatik Kök Neden Analizi (Root Cause)</span>
+                  <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-indigo-300">
+                    Hedef: {rootCause.targetMetric}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-base font-bold text-white leading-relaxed">
+                  {rootCause.summaryNarrative}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {rootCause.primaryDrivers.length > 0 && (
+            <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+              {rootCause.primaryDrivers.map((driver, idx) => (
+                <div key={idx} className="rounded-xl border border-white/10 bg-white/5 p-4 backdrop-blur-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-200 uppercase tracking-tight">
+                      {driver.dimension}: <span className="text-indigo-400">{driver.value}</span>
+                    </span>
+                    <span className={cn(
+                      "rounded px-2 py-0.5 text-[10px] font-black uppercase",
+                      driver.direction === 'negative' ? "bg-rose-500/20 text-rose-300" : "bg-emerald-500/20 text-emerald-300"
+                    )}>
+                      %{driver.impactScore} Etki
+                    </span>
+                  </div>
+                  <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400 border-t border-white/5 pt-2">
+                    <span>Genel Ort: {driver.baselineAverage.toLocaleString('tr-TR')}</span>
+                    <span className="font-bold text-white">Grup: {driver.currentValue.toLocaleString('tr-TR')}</span>
+                  </div>
+                  <p className="mt-2 text-xs text-slate-300 leading-relaxed">{driver.narrative}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 2. Financial Specialized Domain */}
+      {financial && (
+        <section className="space-y-6">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <MetricCard
+              label={financial.revenueBasis === 'gross_of_tax' ? 'Toplam Gelir (KDV dahil)' : 'Toplam Gelir / Matrah'}
+              value={money(financial.totalRevenue)}
+              hint="Ciro/matrah kolonu bulunamadı."
+            />
+            <MetricCard
+              label="Toplam Maliyet / Gider"
+              value={money(financial.totalCost)}
+              hint="Bu dosyada maliyet/gider kolonu yok."
+            />
+            <MetricCard
+              label="Brüt Kâr"
+              value={money(financial.grossProfit)}
+              tone={(financial.grossProfit ?? 0) >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}
+              hint="Maliyet bilinmeden kâr hesaplanamaz."
+            />
+            <MetricCard
+              label="Brüt Kâr Marjı"
+              value={percent(financial.grossMarginPct)}
+              tone="text-indigo-600 dark:text-indigo-400"
+              hint="Maliyet bilinmeden marj hesaplanamaz."
+            />
+            <MetricCard
+              label="Toplam KDV / Vergi"
+              value={money(financial.totalTaxKdv)}
+              hint="KDV kolonu bulunamadı."
+            />
+          </div>
+
+          {/* Sonucun neye dayandığı ve nelerin eksik olduğu görünür olmalı. */}
+          <EngineAuditStrip {...financial} />
+
+          {financial.monthlyCashFlow.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">Aylık Nakit Akışı & Runway Projeksiyonu</h4>
+                  {financial.cashRunwayMonths && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Tahmini Nakit Dayanma Süresi (Runway): <span className="font-bold text-emerald-600 dark:text-emerald-400">{financial.cashRunwayMonths} Ay</span>
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <th className="pb-2 font-semibold">Dönem</th>
+                      <th className="pb-2 font-semibold">Giriş (Inflow)</th>
+                      <th className="pb-2 font-semibold">Çıkış (Outflow)</th>
+                      <th className="pb-2 font-semibold">Net Akış</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {financial.monthlyCashFlow.map((flow) => (
+                      <tr key={flow.month}>
+                        <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{flow.month}</td>
+                        <td className="py-2.5 text-emerald-600 dark:text-emerald-400">₺{flow.inflow.toLocaleString('tr-TR')}</td>
+                        <td className="py-2.5 text-rose-600 dark:text-rose-400">₺{flow.outflow.toLocaleString('tr-TR')}</td>
+                        <td className={cn("py-2.5 font-bold", flow.net >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400")}>
+                          ₺{flow.net.toLocaleString('tr-TR')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 3. Sales Specialized Domain */}
+      {sales && (
+        <section className="space-y-6">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam Satış Hacmi</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{money(sales.totalSales)}</p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">İşlem / Sipariş Sayısı</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{sales.totalOrders.toLocaleString('tr-TR')}</p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Ortalama Sepet Tutarı (AOV)</p>
+              <p className="mt-2 text-2xl font-bold text-indigo-600 dark:text-indigo-400">{money(sales.averageOrderValue)}</p>
+            </div>
+          </div>
+
+          {sales.rfmSegments.length > 0 && (
+            <div>
+              <h4 className="mb-3 text-sm font-bold text-slate-900 dark:text-white uppercase tracking-tight">RFM Müşteri Segmentasyonu</h4>
+              <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+                {sales.rfmSegments.map((seg) => (
+                  <div key={seg.segment} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+                    <span className="rounded bg-indigo-50 px-2 py-0.5 text-[10px] font-bold uppercase text-indigo-600 dark:bg-indigo-950/50 dark:text-indigo-300">
+                      {seg.segment}
+                    </span>
+                    <p className="mt-2 text-xl font-bold text-slate-900 dark:text-white">{seg.count} Müşteri</p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">%{seg.percentage} Pay · ₺{seg.totalRevenue.toLocaleString('tr-TR')}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {sales.topProductsPareto.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <h4 className="mb-4 text-sm font-bold text-slate-900 dark:text-white">Pareto (ABC) Ürün Dağılımı (Top Gelir Getirenler)</h4>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <th className="pb-2 font-semibold">Ürün</th>
+                      <th className="pb-2 font-semibold">Ciro</th>
+                      <th className="pb-2 font-semibold">Ciro Payı</th>
+                      <th className="pb-2 font-semibold">Kümülatif Pay</th>
+                      <th className="pb-2 font-semibold">ABC Sınıfı</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {sales.topProductsPareto.map((prod, idx) => (
+                      <tr key={idx}>
+                        <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{prod.product}</td>
+                        <td className="py-2.5 font-semibold text-slate-900 dark:text-white">₺{prod.revenue.toLocaleString('tr-TR')}</td>
+                        <td className="py-2.5 text-slate-600 dark:text-slate-300">%{prod.sharePct}</td>
+                        <td className="py-2.5 text-slate-500 dark:text-slate-400">%{prod.cumulativeSharePct}</td>
+                        <td className="py-2.5">
+                          <span className={cn(
+                            "rounded px-2 py-0.5 text-[10px] font-black",
+                            prod.abcClass === 'A' ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300" : prod.abcClass === 'B' ? "bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300" : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          )}>
+                            Sınıf {prod.abcClass}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <EngineAuditStrip {...sales} />
+        </section>
+      )}
+
+      {/* 4. HR Specialized Domain */}
+      {hr && (
+        <section className="space-y-6">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam Personel Sayısı</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{hr.totalHeadcount}</p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Ortalama Kıdem Süresi</p>
+              <p className={cn('mt-2 text-2xl font-bold', hr.avgTenureYears === null ? 'text-slate-400 dark:text-slate-600' : 'text-slate-900 dark:text-white')}>
+                {count(hr.avgTenureYears, ' Yıl')}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Maaş Eşitsizlik Endeksi (Gini)</p>
+              <p className={cn('mt-2 text-2xl font-bold', hr.salaryDisparityGini === null ? 'text-slate-400 dark:text-slate-600' : 'text-indigo-600 dark:text-indigo-400')}>
+                {count(hr.salaryDisparityGini)}
+              </p>
+            </div>
+          </div>
+
+          {hr.departmentBreakdown.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <h4 className="mb-4 text-sm font-bold text-slate-900 dark:text-white">Departman Maaş Dağılımı ve Eşitlik Tablosu</h4>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <th className="pb-2 font-semibold">Departman</th>
+                      <th className="pb-2 font-semibold">Kişi Sayısı</th>
+                      <th className="pb-2 font-semibold">Ortalama Maaş</th>
+                      <th className="pb-2 font-semibold">Min - Max Maaş</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {hr.departmentBreakdown.map((dept) => (
+                      <tr key={dept.department}>
+                        <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{dept.department}</td>
+                        <td className="py-2.5 text-slate-600 dark:text-slate-300">{dept.count} Çalışan</td>
+                        <td className="py-2.5 font-bold text-emerald-600 dark:text-emerald-400">{money(dept.avgSalary)}</td>
+                        <td className="py-2.5 text-slate-500 dark:text-slate-400">{money(dept.minSalary)} - {money(dept.maxSalary)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <EngineAuditStrip {...hr} />
+        </section>
+      )}
+
+      {/* 5. Inventory Specialized Domain */}
+      {inventory && (
+        <section className="space-y-6">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam SKU Çeşitliliği</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{inventory.totalSkus}</p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam Stok Adedi</p>
+              <p className={cn('mt-2 text-2xl font-bold', inventory.totalStockQty === null ? 'text-slate-400 dark:text-slate-600' : 'text-slate-900 dark:text-white')}>
+                {count(inventory.totalStockQty)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Kritik Stok Uyarısı</p>
+              <p className={cn('mt-2 text-2xl font-bold', inventory.criticalStockCount === null ? 'text-slate-400 dark:text-slate-600' : 'text-rose-600 dark:text-rose-400')}>
+                {count(inventory.criticalStockCount, ' SKU')}
+              </p>
+              {inventory.criticalStockCount === null && (
+                <p className="mt-1 text-[10px] leading-snug text-slate-400 dark:text-slate-500">Kritik eşik kolonu yok.</p>
+              )}
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Tahmini Stok Günü</p>
+              <p className={cn('mt-2 text-2xl font-bold', inventory.estimatedDaysOfInventory === null ? 'text-slate-400 dark:text-slate-600' : 'text-indigo-600 dark:text-indigo-400')}>
+                {count(inventory.estimatedDaysOfInventory, ' Gün')}
+              </p>
+              {inventory.estimatedDaysOfInventory === null && (
+                <p className="mt-1 text-[10px] leading-snug text-slate-400 dark:text-slate-500">Satış/çıkış verisi yok.</p>
+              )}
+            </div>
+          </div>
+
+          {inventory.criticalItems.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <h4 className="mb-4 text-sm font-bold text-slate-900 dark:text-white">Stok Seviyesi & Yeniden Sipariş Noktası Tablosu</h4>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <th className="pb-2 font-semibold">SKU / Ürün</th>
+                      <th className="pb-2 font-semibold">Mevcut Stok</th>
+                      <th className="pb-2 font-semibold">Emniyet Stoğu</th>
+                      <th className="pb-2 font-semibold">Sipariş Eşiği</th>
+                      <th className="pb-2 font-semibold">Durum</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {inventory.criticalItems.map((item, idx) => (
+                      <tr key={idx}>
+                        <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{item.sku}</td>
+                        <td className="py-2.5 font-bold text-slate-900 dark:text-white">{item.currentStock}</td>
+                        <td className="py-2.5 text-slate-500 dark:text-slate-400">{count(item.safetyStock)}</td>
+                        <td className="py-2.5 text-slate-500 dark:text-slate-400">{count(item.reorderPoint)}</td>
+                        <td className="py-2.5">
+                          <span className={cn(
+                            "rounded px-2 py-0.5 text-[10px] font-black uppercase",
+                            item.status === 'critical' ? "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                              : item.status === 'warning' ? "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                              : item.status === 'unknown' ? "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                              : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          )}>
+                            {item.status === 'critical' ? 'Kritik' : item.status === 'warning' ? 'Uyarı' : item.status === 'unknown' ? 'Eşik yok' : 'Normal'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <EngineAuditStrip {...inventory} />
+        </section>
+      )}
+
+      {/* 6. Operations Specialized Domain */}
+      {operations && (
+        <section className="space-y-6">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam İşlem / Vardiya</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{operations.totalOperations}</p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Ortalama Duruş Süresi</p>
+              <p className={cn('mt-2 text-2xl font-bold', operations.averageDowntimeMinutes === null ? 'text-slate-400 dark:text-slate-600' : 'text-rose-600 dark:text-rose-400')}>
+                {count(operations.averageDowntimeMinutes, ' Dk')}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">OEE Verimlilik (kısmi)</p>
+              <p className={cn('mt-2 text-2xl font-bold', operations.oeeEstimatedPct === null ? 'text-slate-400 dark:text-slate-600' : 'text-emerald-600 dark:text-emerald-400')}>
+                {percent(operations.oeeEstimatedPct)}
+              </p>
+              {operations.oeeEstimatedPct === null && (
+                <p className="mt-1 text-[10px] leading-snug text-slate-400 dark:text-slate-500">Planlanan süre kolonu yok.</p>
+              )}
+            </div>
+          </div>
+
+          <EngineAuditStrip {...operations} />
+        </section>
+      )}
+
+      {/* 7. Feedback Specialized Domain */}
+      {feedback && (
+        <section className="space-y-6">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Ortalama Müşteri Puanı{feedback.sentimentScoreScale ? ` (${feedback.sentimentScoreScale} üzerinden)` : ''}
+              </p>
+              <p className={cn('mt-2 text-2xl font-bold', feedback.averageSentimentScore === null ? 'text-slate-400 dark:text-slate-600' : 'text-indigo-600 dark:text-indigo-400')}>
+                {count(feedback.averageSentimentScore)}
+              </p>
+              {feedback.averageSentimentScore === null && (
+                <p className="mt-1 text-[10px] leading-snug text-slate-400 dark:text-slate-500">Puan kolonu yok; metinden puan üretilmez.</p>
+              )}
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Pozitif Geri Bildirim</p>
+              <p className="mt-2 text-2xl font-bold text-emerald-600 dark:text-emerald-400">{feedback.sentimentDistribution.positive}</p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Negatif / Şikayet</p>
+              <p className="mt-2 text-2xl font-bold text-rose-600 dark:text-rose-400">{feedback.sentimentDistribution.negative}</p>
+            </div>
+          </div>
+
+          <EngineAuditStrip {...feedback} />
+        </section>
+      )}
+    </div>
+  );
+}
+
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 export default function Dashboard() {
@@ -517,7 +1059,7 @@ export default function Dashboard() {
   const [expandedInsights, setExpandedInsights] = useState<Record<string, boolean>>({});
   
   // Tab control inside Dashboard
-  const [subTab, setSubTab] = useState<'overview' | 'forecast'>('overview');
+  const [subTab, setSubTab] = useState<'overview' | 'specialized' | 'forecast'>('overview');
   
   // Drag and Drop Layout states
   const [widgets, setWidgets] = useState<DashboardWidget[]>([]);
@@ -711,6 +1253,18 @@ export default function Dashboard() {
               Genel Özet
             </button>
             <button
+              onClick={() => setSubTab('specialized')}
+              className={cn(
+                "px-3.5 py-1.5 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5",
+                subTab === 'specialized'
+                  ? (isDark ? "bg-slate-800 text-white shadow-sm" : "bg-white text-slate-900 shadow-sm")
+                  : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+              )}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+              Derin Alan Analitiği
+            </button>
+            <button
               onClick={() => setSubTab('forecast')}
               className={cn(
                 "px-3.5 py-1.5 rounded-md text-xs font-semibold transition-all",
@@ -862,12 +1416,23 @@ export default function Dashboard() {
       {/* Tab Contents */}
       {!isDashboardLoading && (
         subTab === 'forecast' ? (
-          <AnalysisStudio
-            profile={dashboard.profile}
-            datasetFilename={dashboard.datasetFilename}
-            datasetCount={dashboard.datasetCount}
-            isDark={isDark}
-          />
+          <ErrorBoundary section="Gelecek Tahmini" isDark={isDark}>
+            <AnalysisStudio
+              profile={dashboard.profile}
+              datasetFilename={dashboard.datasetFilename}
+              datasetCount={dashboard.datasetCount}
+              forecastTargets={dashboard.forecastTargets}
+              isDark={isDark}
+            />
+          </ErrorBoundary>
+        ) : subTab === 'specialized' ? (
+          <ErrorBoundary section="Derin Alan Analitiği" isDark={isDark}>
+            <SpecializedDashboardView
+              analysis={dashboard.specializedAnalysis}
+              isDark={isDark}
+              isLoading={isDashboardLoading}
+            />
+          </ErrorBoundary>
         ) : dashboard.widgets.length === 0 ? (
           <div className="min-h-[380px] flex flex-col items-center justify-center text-center border border-dashed border-slate-300 dark:border-white/10 rounded-3xl bg-white dark:bg-white/5 px-6">
             <LineIcon className="w-12 h-12 text-slate-400 dark:text-[#FFD700] mb-4" />

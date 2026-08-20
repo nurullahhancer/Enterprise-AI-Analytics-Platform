@@ -23,6 +23,8 @@ import pandas as pd
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Path, Query, Response, status
 from pydantic import BaseModel, Field, model_validator
 
+from app.dates import is_date_like_ratio, parse_dates
+
 try:
     import mlflow
 except ImportError:
@@ -492,13 +494,17 @@ def analyze(
                 frame[column] = converted
                 numeric_columns.append(column)
 
-    date_diagnostics = {
-        column: {
-            "valid": int(pd.to_datetime(frame[column], errors="coerce", dayfirst=True, format="mixed").notna().sum()),
-            "invalid": int(frame[column].notna().sum() - pd.to_datetime(frame[column], errors="coerce", dayfirst=True, format="mixed").notna().sum()),
+    # Ortak cozumleyici: ISO ve gg.aa.yyyy ayni kolonda karisik gelse bile
+    # dogru cozulur ve sonuc pandas surumune bagli degildir. Ayrica her kolon
+    # iki kez degil bir kez cozulur.
+    date_diagnostics = {}
+    for column in date_columns:
+        parsed = parse_dates(frame[column])
+        valid = int(parsed.notna().sum())
+        date_diagnostics[column] = {
+            "valid": valid,
+            "invalid": int(frame[column].notna().sum() - valid),
         }
-        for column in date_columns
-    }
     target_column = select_target_column(frame, numeric_columns, request.target_column)
     dataset_type = "time_series" if date_columns and target_column else (
         "crm" if any("customer" in column.lower() or "musteri" in column.lower() for column in frame.columns)
@@ -601,7 +607,7 @@ def is_date_column(column: str, series: pd.Series) -> bool:
     has_date_hint = bool(re.search(r"\b(date|tarih|zaman|time|gun|ay|month)\b", name))
     if pd.api.types.is_numeric_dtype(series) and not has_date_hint:
         return False
-    return pd.to_datetime(series, errors="coerce", dayfirst=True, format="mixed").notna().mean() >= 0.7
+    return is_date_like_ratio(series)
 
 
 def select_target_column(

@@ -1,0 +1,36 @@
+personel_id,ad_soyad,departman,pozisyon,maas,prim,kidem_yili
+101,Ahmet Yilmaz,Yazilim,Kidemli Gelistirici,75000,5000,4
+102,Mehmet Demir,Pazarlama,Uzman,45000,8000,2
+103,Ayse Kaya,IK,IK Uzmani,48000,2000,3
+104,Fatma Sahin,Finans,Muhasebe Uzmani,52000,3000,5
+105,Ali Celik,Yazilim,Yazilim Mimari,95000,10000,7
+106,Canan Yildiz,Pazarlama,Direktor,80000,15000,6
+107,Burak Ozturk,Operasyon,Saha Sorumlusu,42000,1500,2
+108,Deniz Aydin,Urun,Urun Yoneticisi,70000,6000,4
+109,Ece Koc,Musteri Hizmetleri,Temsilci,38000,2500,1
+110,Hakan Polat,Yazilim,Frontend Gelistirici,65000,4000,3
+111,Gokhan Kurt,Lojistik,Depo Muduru,55000,3500,5
+112,Hande Oz,IK,IK Direktoru,85000,8000,8
+113,Ibrahim Tekin,Yazilim,Backend Gelistirici,68000,4500,3
+114,Jale Dogan,Finans,Finans Muduru,88000,7000,9
+115,Kemal Guler,Pazarlama,Dijital Pazarlama,49000,6000,2
+116,Leyla Sen,Musteri Hizmetleri,Takim Lideri,46000,3000,4
+117,Murat Bas,Operasyon,Vardiya Amiri,44000,2000,3
+118,Nurhan Yasar,Yazilim,DevOps Muhendisi,78000,5500,5
+119,Okan Er,Urun,UI/UX Tasarimci,60000,3500,3
+120,Pinar Cetin,IK,Egitim Uzmani,47000,1500,2
+121,Ramazan Ural,Lojistik,Sevkiyat Sorumlusu,41000,1000,2
+122,Selin Aksoy,Pazarlama,Metin Yazari,43000,2500,1
+123,Tarik Kilic,Yazilim,Test Muhendisi,62000,3000,3
+124,Umut Coskun,Finans,Butce Uzmani,54000,3500,4
+125,Volkan Bulut,Musteri Hizmetleri,Temsilci,37500,2000,1
+126,Yasemin Simsek,Yazilim,Veri Muhendisi,82000,6000,4
+127,Zafer Avci,Operasyon,Kalite Kontrol,45000,1500,3
+128,Banu Tas,Urun,Is Analisti,66000,4000,4
+129,Cemil Eren,Lojistik,Depo Elemani,36000,1000,1
+130,Derya Yaman,IK,Bordro Uzmani,50000,2500,3
+131,Emre Bayrak,Yazilim,Mobil Gelistirici,72000,5000,4
+132,Filiz Tan,Pazarlama,Etkinlik Yoneticisi,51000,4500,3
+133,Gulin Varol,Finans,Raporlama Uzmani,53000,3000,3
+134,Harun Saygi,Musteri Hizmetleri,Temsilci,39000,2200,2
+135,Irem Guven,Yazilim,Stajyer Gelistirici,25000,1000,1

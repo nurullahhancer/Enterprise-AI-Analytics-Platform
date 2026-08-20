@@ -47,7 +47,15 @@ export interface EComAccountingMetricsInput {
 export interface BIEngineEvaluationResult {
   riskSignals: BusinessRiskSignal[];
   opportunitySignals: BusinessOpportunitySignal[];
-  overallHealthStatus: 'EXCELLENT' | 'STABLE' | 'AT_RISK' | 'CRITICAL';
+  /**
+   * 'UNKNOWN': değerlendirilebilen kural yok. Bu durumda ekranda sağlık
+   * iddiası yapılmaz; hangi verinin eksik olduğu söylenir.
+   */
+  overallHealthStatus: 'EXCELLENT' | 'STABLE' | 'AT_RISK' | 'CRITICAL' | 'UNKNOWN';
+  /** Girdisi bulunup gerçekten çalıştırılabilen kural sayısı. */
+  evaluatedRules: number;
+  /** Eksik olduğu için çalışamayan kuralların ihtiyaç duyduğu veriler. */
+  missingInputs: string[];
   summaryCounts: {
     criticalCount: number;
     warningCount: number;

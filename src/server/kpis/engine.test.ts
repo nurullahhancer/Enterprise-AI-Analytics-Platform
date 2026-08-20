@@ -121,3 +121,55 @@ describe('KPI calculation engine', () => {
     expect(inspected.numericColumns).toEqual([{ name: 'ciro', nonEmptyCount: 2 }]);
   });
 });
+
+describe('KPI ondalık ayracı kararı', () => {
+  const tanim = (over: Record<string, unknown> = {}) => ({
+    name: 'Toplam',
+    columnName: 'tutar',
+    aggregation: 'sum' as const,
+    thresholdType: 'none' as const,
+    thresholdValue: null,
+    ...over
+  }) as Parameters<typeof evaluateKpiDefinition>[0];
+
+  it('İngilizce ondalık biçimli kolonu satır satır değil kolon bütünüyle okur', () => {
+    // Ölçüldü: eski sürüm her değeri tek başına yorumluyordu. "12.50" ondalık,
+    // "1.234" ise binlik ayracı sanılıyor, toplam 47,934 yerine 4.677,3
+    // çıkıyordu — 97 kat. Kolonda "12.50" ve "8.75" birlikte noktanın ondalık
+    // olduğunu kanıtlıyor; karar bir kez, kolon düzeyinde verilmeli.
+    const dataset = prepareKpiDataset(
+      'urun,tutar\nU0,12.50\nU1,8.75\nU2,1.234\nU3,3.400\nU4,22.05'
+    );
+    const sonuc = evaluateKpiDefinition(tanim(), dataset);
+    expect(sonuc.value).toBeCloseTo(47.934, 3);
+  });
+
+  it('şişmiş toplam yüzünden yanlış eşik ihlali uyarısı üretmez', () => {
+    // Bu, kullanıcıya bildirim ve webhook gönderen yoldur: uydurma bir ihlal
+    // gerçek bir alarmdan daha zararlıdır.
+    const dataset = prepareKpiDataset(
+      'urun,tutar\nU0,12.50\nU1,8.75\nU2,1.234\nU3,3.400\nU4,22.05'
+    );
+    const sonuc = evaluateKpiDefinition(
+      tanim({ thresholdType: 'maximum', thresholdValue: 100 }),
+      dataset
+    );
+    expect(sonuc.status).toBe('healthy');
+  });
+
+  it('Türkçe ondalık biçimi bozulmadan kalır', () => {
+    const dataset = prepareKpiDataset('tutar\n"1.250,50"\n"2.400,25"\n"3.100,00"');
+    expect(evaluateKpiDefinition(tanim(), dataset).value).toBeCloseTo(6750.75, 2);
+  });
+
+  it('ortalama da aynı kolon kararını kullanır', () => {
+    const dataset = prepareKpiDataset('tutar\n12.50\n8.75\n1.234\n3.400');
+    const sonuc = evaluateKpiDefinition(tanim({ aggregation: 'average' }), dataset);
+    expect(sonuc.value).toBeCloseTo((12.5 + 8.75 + 1.234 + 3.4) / 4, 4);
+  });
+
+  it('sayısal kolon listesi de aynı kararla çıkar', () => {
+    const inspected = inspectKpiColumns(prepareKpiDataset('urun,tutar\nA,12.50\nB,1.234'));
+    expect(inspected.numericColumns).toEqual([{ name: 'tutar', nonEmptyCount: 2 }]);
+  });
+});

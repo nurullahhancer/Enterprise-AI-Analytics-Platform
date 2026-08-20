@@ -11,6 +11,8 @@ import pandas as pd
 from sklearn.linear_model import HuberRegressor, LinearRegression
 from sklearn.metrics import r2_score
 
+from app.dates import parse_dates
+
 
 @dataclass(frozen=True)
 class CandidateSpec:
@@ -393,7 +395,13 @@ def _predict(spec: CandidateSpec, history: np.ndarray, periods: int) -> np.ndarr
 
 
 def _infer_frequency(date_series: pd.Series) -> tuple[str | None, float, str]:
-    dates = pd.DatetimeIndex(pd.to_datetime(date_series, errors="coerce")).dropna().sort_values().unique()
+    # Tarihler ortak `parse_dates` ile cozulur. Burada eskiden bayraksiz
+    # `pd.to_datetime` cagriliyordu; pandas gg.aa.yyyy degerlerini ABD bicimi
+    # okuyor, "20.01.2026" gibi gunu 12'den buyuk satirlar NaT oluyordu.
+    # Olculdu: gunluk bir Turkce seride 6 tarihin 2'si dusuyor ve medyan aralik
+    # 1 gun yerine 30,5 gun cikiyordu — gunluk veri "aylik" sanilip tahmin ufku
+    # aylarca ileriye kayiyordu.
+    dates = pd.DatetimeIndex(parse_dates(date_series)).dropna().sort_values().unique()
     if len(dates) < 2:
         return None, 1.0, "unknown"
     inferred: str | None = None
@@ -402,7 +410,10 @@ def _infer_frequency(date_series: pd.Series) -> tuple[str | None, float, str]:
             inferred = pd.infer_freq(dates)
         except ValueError:
             inferred = None
-    differences = np.diff(dates.asi8) / 86_400_000_000_000
+    # `asi8` birim bağımlıdır (pandas 3 ile nanosaniye varsayımı bozuluyor ve
+    # aylık bir seri 0.03 günlük adım gibi görünüyordu). `timedelta64` ile
+    # bölmek birimden bağımsız olarak gün farkını verir.
+    differences = np.diff(dates.to_numpy()) / np.timedelta64(1, "D")
     differences = differences[differences > 0]
     median_days = float(np.median(differences)) if len(differences) else 1.0
     weekdays_only = bool(np.all(dates.weekday < 5))
@@ -428,7 +439,14 @@ def _infer_frequency(date_series: pd.Series) -> tuple[str | None, float, str]:
 
 
 def _future_dates(date_series: pd.Series, periods: int, frequency: str | None, cadence_days: float) -> list[pd.Timestamp]:
-    last_date = pd.Timestamp(pd.to_datetime(date_series).max())
+    # Son gozlem tarihi, frekans hesabiyla ayni yorumla bulunmak zorunda;
+    # aksi halde tahminin baslangic noktasi kayar. `parse_dates` cozulemeyen
+    # degeri NaT yapar: eskiden `errors="coerce"` yoktu ve tek bir bozuk deger
+    # tum istegi patlatirdi.
+    parsed_dates = parse_dates(date_series).dropna()
+    if parsed_dates.empty:
+        return []
+    last_date = pd.Timestamp(parsed_dates.max())
     if frequency:
         try:
             return list(pd.date_range(start=last_date, periods=periods + 1, freq=frequency)[1:])
@@ -904,7 +922,7 @@ def build_regression_forecast_v7(
 
     if date_columns:
         parsed_candidates = [
-            (column, pd.to_datetime(frame[column], errors="coerce", dayfirst=True, format="mixed"))
+            (column, parse_dates(frame[column]))
             for column in date_columns
         ]
         date_column, parsed_dates = max(parsed_candidates, key=lambda item: int(item[1].notna().sum()))
@@ -1251,7 +1269,7 @@ def predict_history_v7(history: list[dict[str, Any]], periods: int) -> dict[str,
     frame = pd.DataFrame(history)
     if "date" not in frame or "value" not in frame:
         raise ValueError("history must contain date and value fields")
-    frame["date"] = pd.to_datetime(frame["date"], errors="coerce", dayfirst=True, format="mixed")
+    frame["date"] = parse_dates(frame["date"])
     frame["value"] = coerce_numeric_series(frame["value"])
     if frame[["date", "value"]].isna().any(axis=None):
         raise ValueError("history contains invalid date or value entries")

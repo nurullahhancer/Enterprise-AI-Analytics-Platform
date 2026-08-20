@@ -28,6 +28,7 @@ import {
 import { apiFetch, authHeaders, getApiUrl, jsonHeaders } from '../lib/api';
 import { cn } from '../lib/utils';
 import MarkdownContent from '../components/MarkdownContent';
+import type { ForecastTarget } from '../types';
 
 export interface AnalysisProfile {
   rowCount: number;
@@ -46,6 +47,13 @@ interface AnalysisStudioProps {
   profile: AnalysisProfile | null;
   datasetFilename?: string;
   datasetCount?: number;
+  /**
+   * Sunucunun ürettiği tahmin hedefi listesi (puana göre sıralı, ilki önerilen).
+   * Liste istemcide `type === 'numeric' || 'currency'` filtresiyle kuruluyordu;
+   * o filtre tarih ve isim kolonlarını da geçiriyor, sunucunun reddettiği
+   * seçenekleri kullanıcıya sunuyordu.
+   */
+  forecastTargets?: ForecastTarget[];
   isDark: boolean;
 }
 
@@ -104,6 +112,10 @@ interface AnalysisResult {
     r2?: number;
     smape?: number;
   };
+  /** Modelin kendi kalite notu: sonucu ne kadar ciddiye almak gerektiğini söyler. */
+  qualityGrade?: 'high' | 'medium' | 'low';
+  /** Motorun ürettiği karar desteği cümlesi; düşük kalitede uyarı içerir. */
+  decisionSupport?: string;
   forecast: ForecastPoint[];
   anomalies: JsonRecord[];
   anomalyModel?: string;
@@ -276,6 +288,8 @@ const normalizeAnalysisResult = (payload: unknown): AnalysisResult => {
       r2: numberValue(forecastMetrics.r2, validationMetrics.r2, topMetrics.r2),
       smape: numberValue(forecastMetrics.smape, validationMetrics.smape, topMetrics.smape),
     },
+    qualityGrade: (textValue(forecastMetrics.quality_grade, forecastMetrics.qualityGrade) as AnalysisResult['qualityGrade']) || undefined,
+    decisionSupport: textValue(forecastMetrics.decision_support, forecastMetrics.decisionSupport),
     forecast,
     anomalies: listOfRecords(anomaliesEnvelope.data ?? source.anomalyData ?? source.anomaly_data),
     anomalyModel: textValue(anomaliesEnvelope.model),
@@ -373,6 +387,29 @@ const formatForecastPeriod = (value: string): string => {
   return date
     ? new Intl.DateTimeFormat('tr-TR', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(date)
     : value.replace(/^row\s*/i, 'Kayıt ').replace(/^dönem\s*/i, 'Dönem ');
+};
+
+/**
+ * "3 dönem" kullaniciya hicbir sey soylemiyordu: gun mu, hafta mi, ay mi?
+ * Donem uzunlugunu sunucu veriye bakarak seciyor; burada uretilen tahmin
+ * tarihlerinin araligindan geri okuyup etikete yaziyoruz.
+ */
+type PeriodUnit = { singular: string; plural: string; days: number };
+
+const detectPeriodUnit = (forecast: ForecastPoint[]): PeriodUnit | null => {
+  const dates = forecast.map((point) => forecastDate(point.row)).filter((date): date is Date => date !== null);
+  if (dates.length < 2) return null;
+  const gaps: number[] = [];
+  for (let index = 1; index < dates.length; index += 1) {
+    gaps.push(Math.abs(dates[index].getTime() - dates[index - 1].getTime()) / 86_400_000);
+  }
+  gaps.sort((a, b) => a - b);
+  const median = gaps[Math.floor(gaps.length / 2)];
+  if (!Number.isFinite(median) || median <= 0) return null;
+  if (median <= 1.5) return { singular: 'gün', plural: 'gün', days: 1 };
+  if (median <= 10) return { singular: 'hafta', plural: 'hafta', days: 7 };
+  if (median <= 45) return { singular: 'ay', plural: 'ay', days: 30 };
+  return { singular: 'dönem', plural: 'dönem', days: median };
 };
 
 const forecastWindowLabel = (forecast: ForecastPoint[]): string => {
@@ -484,18 +521,29 @@ export default function AnalysisStudio({
   profile,
   datasetFilename,
   datasetCount,
+  forecastTargets,
   isDark,
 }: AnalysisStudioProps) {
+  // Sunucu listesi varsa o kullanılır. Eski istemci filtresi yalnızca sunucu
+  // henüz liste göndermiyorsa (eski önbellek/yanıt) yedek olarak devrededir.
+  const targets = useMemo<ForecastTarget[]>(() => {
+    if (forecastTargets && forecastTargets.length > 0) return forecastTargets;
+    return (profile?.columns || [])
+      .filter((column) => column.type === 'numeric' || column.type === 'currency')
+      .map((column, index) => ({ column: column.name, score: 0, recommended: index === 0, coverage: 1, note: null }));
+  }, [forecastTargets, profile]);
   const numericColumns = useMemo(() => (
-    profile?.columns.filter((column) => column.type === 'numeric' || column.type === 'currency') || []
-  ), [profile]);
+    targets
+      .map((target) => profile?.columns.find((column) => column.name === target.column))
+      .filter((column): column is AnalysisProfile['columns'][number] => Boolean(column))
+  ), [targets, profile]);
   const useCasePresets = useMemo(() => {
     const normalized = (value: string) => value.toLocaleLowerCase('tr-TR').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i');
     const find = (pattern: RegExp) => numericColumns.find((column) => pattern.test(normalized(column.name)));
     return [
       { key: 'demand', label: 'Talep / Satış Tahmini', column: find(/talep|demand|adet|quantity|qty|satis|sales/) },
       { key: 'cash', label: 'Nakit Akışı', column: find(/nakit|cash|bakiye|balance|net|ciro|gelir|revenue|amount|tutar/) },
-      { key: 'churn', label: 'Churn Riski', column: find(/churn|kayip|terk|iptal|turnover|attrition/) },
+      { key: 'churn', label: 'Müşteri Kaybı Riski', column: find(/churn|kayip|terk|iptal|turnover|attrition/) },
     ].filter((preset): preset is { key: string; label: string; column: AnalysisProfile['columns'][number] } => Boolean(preset.column));
   }, [numericColumns]);
   const [targetColumn, setTargetColumn] = useState('');
@@ -509,22 +557,37 @@ export default function AnalysisStudio({
   const [isDownloading, setIsDownloading] = useState(false);
   const [actionNotice, setActionNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const activeRequest = useRef<AbortController | null>(null);
+  /** Ayni veri seti + hedef icin otomatik tahmini yalnizca bir kez calistirir. */
+  const autoRunKey = useRef<string | null>(null);
+
+  const recommendedTarget = useMemo(
+    () => targets.find((target) => target.recommended)?.column || targets[0]?.column || '',
+    [targets]
+  );
+  const activeTarget = useMemo(
+    () => targets.find((target) => target.column === targetColumn) || null,
+    [targets, targetColumn]
+  );
+  const periodUnit = useMemo(() => (result ? detectPeriodUnit(result.forecast) : null), [result]);
 
   useEffect(() => {
-    if (!profile || numericColumns.length === 0) {
+    if (!profile || targets.length === 0) {
       setTargetColumn('');
       setResult(null);
       setInterpretation(null);
-    } else {
-      setTargetColumn((current) => (
-        numericColumns.some((column) => column.name === current) ? current : numericColumns[0]?.name || ''
-      ));
+      return;
     }
-  }, [numericColumns, profile]);
+    // Varsayilan, kolon sirasindaki ilk sayisal kolon degil, is anlami en
+    // yuksek olan kolondur. Eskiden "adet" gibi bir kolon varsayilan geliyordu.
+    setTargetColumn((current) => (
+      targets.some((target) => target.column === current) ? current : recommendedTarget
+    ));
+  }, [targets, profile, recommendedTarget]);
 
   useEffect(() => {
     setResult(null);
     setInterpretation(null);
+    autoRunKey.current = null;
   }, [datasetFilename]);
 
   useEffect(() => () => activeRequest.current?.abort(), []);
@@ -606,6 +669,33 @@ export default function AnalysisStudio({
       }
     }
   };
+
+  /**
+   * Ekran acildiginda tahmini kendiliginden calistirir.
+   *
+   * Onceki davranis: kullanici bos bir form goruyordu ve hicbir sey olmuyordu.
+   * Kullanicilarin buyuk bolumu "sistem tahmin yapamiyor" diye okudu. Sistem
+   * zaten en anlamli metrigi secebiliyor; secip calistirmamak icin bir sebep
+   * yok. Kullanici metrigi veya donem sayisini degistirdiginde formu elle
+   * calistirmaya devam eder.
+   */
+  useEffect(() => {
+    if (!targetColumn || isRunning) return;
+    const key = `${datasetFilename || ''}::${targetColumn}::${periods}`;
+    if (autoRunKey.current === key) return;
+
+    // Kisa gecikme: kullanici acilir listede hizlica gezinirken her adim icin
+    // istek atilmasin.
+    const timer = setTimeout(() => {
+      autoRunKey.current = key;
+      void runAnalysis();
+    }, 350);
+    return () => clearTimeout(timer);
+    // runAnalysis kasitli olarak bagimlilik listesinde degil: her render'da
+    // yeniden olusuyor ve listeye eklenirse dongu olur. Tekrari engelleyen
+    // sey autoRunKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetColumn, datasetFilename, periods, isRunning]);
 
   const interpretAnalysis = async () => {
     if (!result?.analysisRunId || isInterpreting) return;
@@ -694,7 +784,13 @@ export default function AnalysisStudio({
             </div>
             <h3 className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100 md:text-2xl">Gelecek Tahmini</h3>
             <p className="mt-1 max-w-2xl text-xs leading-5 text-slate-500 dark:text-slate-400">
-              Tahmin etmek istediğiniz iş metriğini ve dönem sayısını seçin. Model beklenen tutarları ve güven aralığını doğrudan hesaplayacaktır.
+              En anlamlı metrik için tahmin otomatik hesaplanır. İsterseniz metriği veya kaç dönem ileriye
+              bakılacağını değiştirin; sonuç kendiliğinden yenilenir.
+            </p>
+            <p className="mt-1 max-w-2xl text-[11px] leading-5 text-slate-400 dark:text-slate-500">
+              {periodUnit
+                ? `Bu veri için dönem uzunluğu ${periodUnit.singular} olarak seçildi; tahmin edilen tarihler aşağıda görünür.`
+                : 'Dönem uzunluğu (gün / hafta / ay) veriye bakılarak otomatik seçilir; tahmin edilen tarih aralığı sonuçta yazar.'}
             </p>
             {profile && (
               <p className="mt-2.5 text-xs text-slate-400 dark:text-slate-500">
@@ -729,16 +825,25 @@ export default function AnalysisStudio({
               <select
                 value={targetColumn}
                 onChange={(event) => setTargetColumn(event.target.value)}
-                disabled={isRunning || numericColumns.length === 0}
+                disabled={isRunning || targets.length === 0}
                 className="min-h-10 w-full rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               >
-                {numericColumns.length === 0 && <option value="">Tahmin edilecek alan yok</option>}
-                {numericColumns.map((column) => <option key={column.name} value={column.name}>{friendlyTargetLabel(column.name)}</option>)}
+                {targets.length === 0 && <option value="">Tahmin edilecek alan yok</option>}
+                {targets.map((target) => (
+                  <option key={target.column} value={target.column}>
+                    {friendlyTargetLabel(target.column)}{target.recommended ? ' — önerilen' : ''}
+                  </option>
+                ))}
               </select>
+              {activeTarget?.note && (
+                <p className="mt-1.5 text-[11px] leading-snug text-amber-600 dark:text-amber-400">{activeTarget.note}</p>
+              )}
             </label>
 
             <label className="block">
-              <span className="mb-1.5 block text-xs font-medium text-slate-500 dark:text-slate-400">Dönem Sayısı</span>
+              <span className="mb-1.5 block text-xs font-medium text-slate-500 dark:text-slate-400">
+                {periodUnit ? `Kaç ${periodUnit.singular} ileri?` : 'Dönem Sayısı'}
+              </span>
               <select
                 value={periods}
                 onChange={(event) => setPeriods(Number(event.target.value))}
@@ -746,7 +851,9 @@ export default function AnalysisStudio({
                 className="min-h-10 w-full rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-900 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               >
                 {Array.from({ length: 12 }, (_, index) => index + 1).map((period) => (
-                  <option key={period} value={period}>{period} dönem</option>
+                  <option key={period} value={period}>
+                    {period} {periodUnit ? (period === 1 ? periodUnit.singular : periodUnit.plural) : 'dönem'}
+                  </option>
                 ))}
               </select>
             </label>
@@ -772,10 +879,13 @@ export default function AnalysisStudio({
         </div>
       )}
 
-      {profile && numericColumns.length === 0 && (
+      {profile && targets.length === 0 && (
         <div role="alert" className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          Bu dosyada tahmin edilebilecek sayısal bir alan bulunamadı. Satış, ciro veya adet içeren bir dosya yükleyin.
+          <span>
+            Bu dosyada tahmin edilebilecek sayısal bir iş ölçütü bulunamadı. Tarih, kimlik ve metin kolonları
+            tahmin hedefi olamaz. Tutar, ciro, adet veya benzeri bir ölçüt içeren bir dosya yükleyin.
+          </span>
         </div>
       )}
 
@@ -840,6 +950,34 @@ export default function AnalysisStudio({
               </div>
             </div>
 
+            {/*
+              Modelin kendi kalite notu ekranda gorunmek zorunda.
+              Gercek veriyle olculdu: gunluk ciro serisinde motor
+              quality_grade="low", R²=-0,06 uretti ve tuttugu tahmin "egitim
+              ortalamasini" ancak %0,8 gecti. Ekran ise kalin bir rakam ve
+              "mevcut plani koruyun" onerisi gosteriyordu. Model kendi
+              guvenmedigi bir sayiyi kullaniciya guvenle sunmak, urunun
+              guvenilirligini toptan yok eder.
+            */}
+            {result.qualityGrade === 'low' && (
+              <div role="alert" className="mt-5 flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-500/30 dark:bg-amber-500/10">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="text-xs leading-5 text-amber-900 dark:text-amber-200">
+                  <p className="font-bold">Bu tahmin zayıf: karar dayanağı olarak kullanmayın.</p>
+                  <p className="mt-1">
+                    Model, geçmiş veride kendini sınadığında “geçmiş ortalamayı söylemekten” anlamlı ölçüde
+                    daha iyi sonuç veremedi. Aşağıdaki sayı bir <strong>kaba referans</strong>tır; stok, nakit
+                    veya personel kararı için tek başına yeterli değildir.
+                    {result.metrics.smape !== undefined && <> Ortalama sapma: <strong>%{formatNumber(result.metrics.smape, 1)}</strong>.</>}
+                  </p>
+                  <p className="mt-1">
+                    Daha güvenilir tahmin için: daha uzun geçmiş (en az 6-12 ay), düzenli aralıklı kayıtlar ve
+                    tek bir ölçüt üzerinde toplanmış veri gerekir.
+                  </p>
+                </div>
+              </div>
+            )}
+
             {businessForecast ? (
               <div className="mt-5 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 p-5 dark:border-slate-800 dark:bg-slate-900/40">
                 <div className="flex items-start gap-3">
@@ -868,13 +1006,16 @@ export default function AnalysisStudio({
                   </div>
                 </div>
 
-                <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-blue-100 bg-blue-50/70 p-3.5 text-blue-900 dark:border-blue-900/40 dark:bg-blue-950/30 dark:text-blue-200">
-                  <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                  <div>
-                    <p className="text-xs font-bold">Aksiyon Önerisi</p>
-                    <p className="mt-0.5 text-xs leading-5">{businessForecast.action}</p>
+                {/* Zayif bir tahminden is tavsiyesi uretilmez. */}
+                {result.qualityGrade !== 'low' && (
+                  <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-blue-100 bg-blue-50/70 p-3.5 text-blue-900 dark:border-blue-900/40 dark:bg-blue-950/30 dark:text-blue-200">
+                    <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <div>
+                      <p className="text-xs font-bold">Aksiyon Önerisi</p>
+                      <p className="mt-0.5 text-xs leading-5">{businessForecast.action}</p>
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             ) : null}
 

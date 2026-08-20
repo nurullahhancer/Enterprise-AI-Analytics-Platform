@@ -134,3 +134,38 @@ describe('tabular source normalization', () => {
     ])).toThrow(DatasetCompatibilityError);
   });
 });
+
+describe('anchorDatasetId — derin alan analitigi dogru veri setinin turunu kullanir', () => {
+  /**
+   * Gösterge paneli veri seti türünü eskiden `datasetIds[0]`'dan okuyordu. O dizi
+   * yükleme tarihine göre sıralıdır, yani en ESKİ dosyayı verir. Kullanıcı yeni
+   * bir muhasebe dosyası yükleyip onu ana dosya yaptığında tür hâlâ eski
+   * dosyadan okunuyor, "Derin Alan Analitiği" boş kalıyordu. Artık çapa
+   * (referans) veri seti açıkça dışa aktarılıyor.
+   */
+  it('capa, referans olarak verilen veri setidir — listenin ilki degil', () => {
+    const combined = combineDatasets(
+      [
+        dataset(1, 'eski.csv', 'tarih,ciro,bolge\n2026-01-01,100,A'),
+        dataset(2, 'yeni.csv', 'tarih,ciro,bolge\n2026-02-01,200,B')
+      ],
+      2
+    );
+
+    expect(combined?.datasetIds[0]).toBe(1);
+    expect(combined?.anchorDatasetId).toBe(2);
+  });
+
+  it('referans verilmezse ilk veri seti capa olur', () => {
+    const combined = combineDatasets([
+      dataset(1, 'eski.csv', 'tarih,ciro,bolge\n2026-01-01,100,A'),
+      dataset(2, 'yeni.csv', 'tarih,ciro,bolge\n2026-02-01,200,B')
+    ]);
+    expect(combined?.anchorDatasetId).toBe(1);
+  });
+
+  it('tek dosyada capa o dosyadir', () => {
+    const combined = combineDatasets([dataset(7, 'tek.csv', 'tarih,ciro\n2026-01-01,100')]);
+    expect(combined?.anchorDatasetId).toBe(7);
+  });
+});

@@ -80,6 +80,13 @@ export function refreshAccessToken(): Promise<boolean> {
       headers: jsonHeaders(),
       body: mobileRefresh ? JSON.stringify({ refreshToken: mobileRefresh }) : undefined
     });
+    // 409 = başka bir sekme aynı anda yeniliyor. Oturum sağlam; kısa bir
+    // bekleyişten sonra istek tekrarlanabilir. Token'ları temizlemek burada
+    // kullanıcıyı sebepsiz yere çıkışa zorlardı.
+    if (response.status === 409) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      return true;
+    }
     if (!response.ok) {
       clearAuthTokens();
       return false;

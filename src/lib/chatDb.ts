@@ -218,3 +218,43 @@ export async function deleteChatSession(
     return deleted;
   });
 }
+
+export async function getRecentMessages(
+  organizationId: string,
+  email: string,
+  sessionId: string,
+  limit = 10
+): Promise<ChatMessageRecord[]> {
+  await ready();
+  return database.tenantTransaction(organizationId, async (tx) => {
+    const session = await tx.get<{ id: string }>(
+      `SELECT id FROM chat_sessions WHERE id = ? AND organization_id = ? AND email = ?`,
+      [sessionId, organizationId, email]
+    );
+    if (!session) return [];
+
+    const rows = await tx.all<{
+      id: string;
+      session_id: string;
+      role: string;
+      content: string;
+      created_at: string;
+    }>(
+      `SELECT id, session_id, role, content, created_at
+       FROM chat_messages
+       WHERE session_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      [sessionId, limit]
+    );
+
+    return rows.reverse().map((msg) => ({
+      id: msg.id,
+      sessionId: msg.session_id,
+      role: msg.role as 'user' | 'assistant',
+      content: msg.content,
+      createdAt: msg.created_at
+    }));
+  });
+}
+

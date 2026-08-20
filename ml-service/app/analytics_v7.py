@@ -29,6 +29,8 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold, cross
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler
 
+from app.dates import is_date_like_ratio
+
 EnvelopeFactory = Callable[..., Any]
 
 CLASSIFICATION_USE_CASES = (
@@ -70,8 +72,9 @@ def _is_date_like(column: str, series: pd.Series) -> bool:
     hinted = bool(re.search(r"\b(date|tarih|zaman|time|gun|ay|month|year|yil)\b", name))
     if pd.api.types.is_numeric_dtype(series) and not hinted:
         return False
-    parsed = pd.to_datetime(series, errors="coerce", dayfirst=True, format="mixed")
-    return bool(parsed.notna().mean() >= 0.70)
+    # Ortak cozumleyici: ISO ve gg.aa.yyyy ayni kolonda karisik gelse bile
+    # dogru cozulur ve sonuc pandas surumune bagli degildir.
+    return is_date_like_ratio(series, threshold=0.70)
 
 
 def _finite_numeric_frame(

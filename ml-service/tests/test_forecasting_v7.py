@@ -5,6 +5,8 @@ import pandas as pd
 import pytest
 
 from app.forecasting_v7 import (
+    _future_dates,
+    _infer_frequency,
     _quality_score,
     build_regression_forecast_v7,
     predict_history_v7,
@@ -343,3 +345,64 @@ def test_target_selection_chooses_single_clear_measure_and_rejects_identifier() 
 
     frame = pd.DataFrame({"Musteri_ID": [101, 102, 103, 104], "Revenue": [10, 20, 25, 30]})
     assert select_target_column_v7(frame, ["Musteri_ID", "Revenue"], None) == "Revenue"
+
+
+# ---------------------------------------------------------------------------
+# Turkce tarih bicimi (gg.aa.yyyy)
+#
+# Olculdu: `_infer_frequency` ve `_future_dates`, dosyanin geri kalanindan
+# farkli olarak `dayfirst=True, format="mixed"` kullanmiyordu. pandas bu
+# ayarsiz "20.01.2026" gibi gunu 12'den buyuk degerleri NaT yapar, kalanlari da
+# ay/gun ters okur. Gunluk bir Turkce seride 6 tarihin 3'u dusuyor, medyan
+# aralik 1 gun yerine 30,5 gun cikiyor ve tahmin "aylik" varsayilarak aylarca
+# ileriye kayiyordu.
+# ---------------------------------------------------------------------------
+
+TURKCE_GUNLUK = pd.Series([
+    "05.01.2026", "06.01.2026", "07.01.2026",
+    "14.01.2026", "15.01.2026", "20.01.2026",
+])
+
+
+def test_turkce_gunluk_seri_gunluk_olarak_taninir():
+    # Tarihler: 05, 06, 07, 14, 15, 20 Ocak -> araliklar 1,1,7,1,5 -> medyan 1.
+    # dayfirst olmadan 14 ve 20 dusuyor, kalanlar Mayis/Haziran okunuyor ve
+    # medyan 30 gunun uzerine cikiyordu.
+    _frequency, median_days, _reason = _infer_frequency(TURKCE_GUNLUK)
+    assert median_days == pytest.approx(1.0)
+
+
+def test_turkce_tarihlerin_hicbiri_dusmez():
+    parsed = pd.to_datetime(TURKCE_GUNLUK, errors="coerce", dayfirst=True, format="mixed")
+    assert parsed.notna().all()
+
+
+def test_gelecek_tarihler_son_gozlemden_devam_eder():
+    future = _future_dates(TURKCE_GUNLUK, periods=3, frequency="D", cadence_days=1.0)
+    assert len(future) == 3
+    # Son gozlem 20 Ocak 2026; 1 Temmuz degil.
+    assert future[0] == pd.Timestamp("2026-01-21")
+    assert future[-1] == pd.Timestamp("2026-01-23")
+
+
+def test_gunu_on_ikiden_buyuk_tarih_ay_sanilmaz():
+    future = _future_dates(pd.Series(["14.02.2026"]), periods=1, frequency="D", cadence_days=1.0)
+    assert future[0] == pd.Timestamp("2026-02-15")
+
+
+def test_tamamen_bozuk_tarihlerde_patlamaz():
+    # `errors="coerce"` olmadan tek bir bozuk deger tum istegi patlatirdi.
+    assert _future_dates(pd.Series(["bozuk", "deger"]), periods=2, frequency="D", cadence_days=1.0) == []
+
+
+def test_iso_tarihler_bozulmaz():
+    iso = pd.Series(["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"])
+    _frequency, median_days, _reason = _infer_frequency(iso)
+    assert median_days == pytest.approx(1.0)
+    assert _future_dates(iso, periods=1, frequency="D", cadence_days=1.0)[0] == pd.Timestamp("2026-01-09")
+
+
+def test_aylik_seri_hala_aylik_taninir():
+    aylik = pd.Series(["01.01.2026", "01.02.2026", "01.03.2026", "01.04.2026"])
+    _frequency, median_days, _reason = _infer_frequency(aylik)
+    assert 28 <= median_days <= 32

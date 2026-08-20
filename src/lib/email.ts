@@ -51,8 +51,26 @@ export async function sendTransactionalEmail(message: TransactionalEmail): Promi
   await response.body?.cancel();
 }
 
+/**
+ * Kullanıcıya gidecek bağlantıyı üretir (davet, şifre sıfırlama, doğrulama).
+ *
+ * `APP_URL` tanımsızsa sabit bir varsayılana düşmek sessiz bir arıza üretir:
+ * bağlantı oluşur, e-posta gider, kullanıcı tıklar ve hiçbir şey olmaz. Üretimde
+ * bunu fark etmenin tek yolu, davet ettiğiniz kişinin size "çalışmıyor"
+ * demesidir.
+ *
+ * Bu yüzden yalnızca geliştirme ortamında varsayılana düşülür; diğer her yerde
+ * eksik yapılandırma yüksek sesle hata verir.
+ */
 export function appLink(pathname: string, params: Record<string, string>): string {
-  const baseUrl = (process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const configured = (process.env.APP_URL || '').trim();
+  if (!configured && process.env.NODE_ENV === 'production') {
+    throw Object.assign(new Error('APP_URL tanımlı değil; davet ve şifre sıfırlama bağlantıları üretilemez.'), {
+      status: 503,
+      code: 'APP_URL_NOT_CONFIGURED'
+    });
+  }
+  const baseUrl = (configured || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, '');
   const url = new URL(pathname, `${baseUrl}/`);
   Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, value));
   return url.toString();

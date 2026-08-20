@@ -79,7 +79,10 @@ Uygulama, yüksek güvenlik standartlarına uygun olarak mikroservis benzeri bir
 
 ### 🤖 5. Üretken Yapay Zeka (LLM) & RAG Doküman Havuzu
 * **AI İş Yorumları**: Gerçekleştirilen ML analiz çıktılarının NVIDIA / Gemini modelleri ile doğal dile dönüştürülmesi.
-* **PDF & TXT Doküman RAG Havuzu**: PDF ve TXT belgelerinden metin çıkarımı ve belgeler üzerinden bağlamsal AI sohbeti.
+* **PDF & TXT Doküman RAG Havuzu**: PDF ve TXT belgelerinden metin çıkarımı; parçalar kalıcı olarak indekslenir (`document_chunks`, forced RLS altında), gömme vektörleri ile anlamsal arama ve IDF ağırlıklı kelime araması Reciprocal Rank Fusion ile birleştirilir. Yanıtlar `[K1]` biçiminde tıklanabilir kaynak alıntıları taşır; eşik altında kaynak bulunamazsa asistan tahmin yürütmez. Gömme anahtarı yoksa sistem kelime aramasıyla çalışmaya devam eder.
+* **Kimlik Doğrulamalı REST Konnektörü**: Bearer token, özel API anahtarı başlığı, kullanıcı adı/parola veya OAuth2 client-credentials ile korunan uçlardan veri çeker; sayfa/offset/imleç sayfalaması ve kayıt listesi yolu ayarlanabilir. Kimlik bilgileri şifreli saklanır, yanıtlarda dönmez; host izin listesi ve özel ağ reddi aynen geçerlidir.
+* **Muhasebe İçe Aktarma**: Paraşüt, Logo, Mikro, Netsis, Luca, Bizim Hesap ve e-Fatura özet dosyaları için hazır eşleme şablonları; şablonu olmayan dosyada başlıklardan otomatik eşleme. Aktarmadan önce önizleme ve doğrulama raporu (eşleşmeyen kolon, reddedilen satır, mükerrer belge no, tutar tutarsızlığı), ardından kanonik veri seti üretimi (ADR-014).
+* **Veriye Sor (Doğal Dil Sorgu)**: Türkçe soru, LLM tarafından SQL'e değil kapalı şemalı bir JSON sorgu planına çevrilir; plan kiracının kendi veri setinden türetilen kolon kataloğuna karşı doğrulanır ve deterministik bir motorla çalıştırılır (ADR-013). Sonuç tablosunun üstünde planın Türkçe açıklaması gösterilir, tablo CSV olarak indirilebilir. Geçersiz plana tek düzeltme hakkı verilir; her sorgu üretilen planıyla birlikte denetim kaydına yazılır.
 
 ---
 
@@ -89,7 +92,7 @@ Uygulama, yüksek güvenlik standartlarına uygun olarak mikroservis benzeri bir
 |---|---|
 | **Frontend** | React 19, Vite, TypeScript, TailwindCSS, Lucide Icons |
 | **Backend API** | Node.js 22, Express.js, TypeScript, Scrypt, JWT |
-| **Veritabanı** | PostgreSQL 17 (Forced RLS), SQLite (Dev/Migration) |
+| **Veritabanı** | PostgreSQL 17 + pgvector (Forced RLS), SQLite (Dev/Migration) |
 | **ML Engine** | Python 3.11+, FastAPI, Scikit-learn, Pandas, NumPy |
 | **Ters Proxy & Sunucu** | Nginx, Docker Engine, Docker Compose v2 |
 | **Mobil Kabuk** | Capacitor (Android) |
@@ -183,6 +186,10 @@ Eksiksiz yapılandırma seçenekleri `.env.example` dosyasında yer almaktadır.
 | `BACKUP_AGE_RECIPIENT` | PostgreSQL dump'larını diske yazılmadan önce şifreleyen age public recipient |
 | `IYZICO_*` | iyzico abonelik checkout ve V3 webhook anahtarları |
 | `NVIDIA_API_KEY` / `GEMINI_API_KEY` | İsteğe bağlı LLM yapay zeka entegrasyonu anahtarı |
+| `EMBEDDING_PROVIDER` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | RAG gömme sağlayıcısı, modeli ve vektör boyutu (`none` ile kapatılabilir) |
+| `RAG_TOP_K` / `RAG_MIN_SIMILARITY` | Prompta girecek parça sayısı ve alaka eşiği |
+| `MAX_NLQ_*` | "Veriye Sor" sorgu planı sınırları (satır, gruplama, filtre sayısı vb.) |
+| `MAX_NLQ_EXECUTION_MS` | Sorgu motorunun yumuşak süre bütçesi (varsayılan 3000 ms) |
 
 ---
 

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { database, QueryExecutor } from './database';
+import { schemaVectorDimensions } from './embeddingConfig';
 import logger from './logger';
 
 const BUSINESS_TABLES = [
@@ -34,9 +35,49 @@ const SAAS_TENANT_TABLES = [
   'ai_provider_usage'
 ] as const;
 
-const POSTGRES_RLS_TABLES = [...BUSINESS_TABLES, ...SAAS_TENANT_TABLES] as const;
+/**
+ * Türetilmiş kiracı tabloları: kaynak kaydından (ör. user_documents) üretilir,
+ * kendi `email` kolonu yoktur ve organizasyon kimliği olmayan eski satır
+ * barındırmaz. Bu yüzden geriye dönük veri taşımaya girmez ama RLS kapsamına
+ * BUSINESS_TABLES ile aynı katılıkta dahil edilir.
+ */
+const DERIVED_TENANT_TABLES = [
+  'document_chunks',
+  'dataset_intelligence'
+] as const;
+
+const POSTGRES_RLS_TABLES = [...BUSINESS_TABLES, ...DERIVED_TENANT_TABLES, ...SAAS_TENANT_TABLES] as const;
 
 const SCHEMA_MIGRATION_LOCK = 'enterprise-ai-analytics:schema-migration:v1';
+
+/**
+ * Gömme vektörlerinin nasıl saklandığı.
+ * - `vector`: PostgreSQL + pgvector uzantısı mevcut; arama HNSW indeksiyle
+ *   veri tabanı tarafında yapılır.
+ * - `binary`: SQLite (BLOB) veya pgvector'sız PostgreSQL (BYTEA); arama
+ *   organizasyon kapsamındaki parçalar üzerinde uygulama tarafında yapılır.
+ */
+export type EmbeddingStorageMode = 'vector' | 'binary';
+
+let embeddingStorageMode: EmbeddingStorageMode | null = null;
+
+async function postgresHasVectorType(transaction: QueryExecutor): Promise<boolean> {
+  if (transaction.dialect !== 'postgres') return false;
+  const row = await transaction.get<{ present: string | number }>(
+    "SELECT COUNT(*) AS present FROM pg_type WHERE typname = 'vector'"
+  );
+  return Number(row?.present || 0) > 0;
+}
+
+/**
+ * Şema hazırlanırken belirlenen saklama biçimini döndürür.
+ * initializeSchema() çağrılmadan sorulursa güvenli varsayılan olan ikili
+ * biçime düşer; bu, uygulama tarafı aramayı seçtirir ve asla yanlış SQL
+ * üretmez.
+ */
+export function getEmbeddingStorageMode(): EmbeddingStorageMode {
+  return embeddingStorageMode ?? 'binary';
+}
 
 export function personalOrganizationId(email: string): string {
   return `org_${crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex').slice(0, 24)}`;
@@ -183,6 +224,49 @@ async function createCoreTables(transaction: QueryExecutor): Promise<void> {
       created_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `);
+  await addColumn(transaction, 'user_documents', 'embedding_model', 'TEXT');
+  await addColumn(transaction, 'user_documents', 'indexed_at', timestamp);
+  await addColumn(transaction, 'user_documents', 'index_error', 'TEXT');
+
+  // ── Doküman parçaları ve gömme vektörleri ────────────────────────────────
+  // Parçalar kalıcı olarak saklanır; her sohbet isteğinde dokümanı yeniden
+  // bölmek yerine hazır parçalar üzerinde arama yapılır.
+  const vectorSupported = await postgresHasVectorType(transaction);
+  embeddingStorageMode = vectorSupported ? 'vector' : 'binary';
+  const embeddingColumn = vectorSupported
+    ? `vector(${schemaVectorDimensions()})`
+    : (transaction.dialect === 'postgres' ? 'BYTEA' : 'BLOB');
+
+  await transaction.run(`
+    CREATE TABLE IF NOT EXISTS document_chunks (
+      id ${id},
+      organization_id TEXT NOT NULL REFERENCES saas_organizations(id) ON DELETE CASCADE,
+      document_id INTEGER NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
+      chunk_index INTEGER NOT NULL,
+      content TEXT NOT NULL,
+      char_start INTEGER NOT NULL DEFAULT 0,
+      char_end INTEGER NOT NULL DEFAULT 0,
+      token_estimate INTEGER NOT NULL DEFAULT 0,
+      embedding_model TEXT NOT NULL,
+      embedding_dim INTEGER NOT NULL DEFAULT 0,
+      embedding ${embeddingColumn},
+      created_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await transaction.run('CREATE INDEX IF NOT EXISTS idx_document_chunks_document ON document_chunks(organization_id, document_id, chunk_index)');
+  await transaction.run('CREATE INDEX IF NOT EXISTS idx_document_chunks_model ON document_chunks(organization_id, embedding_model)');
+  if (vectorSupported) {
+    // Kosinüs mesafesi için HNSW. Vektörler birim uzunlukta saklandığından
+    // `<=>` mesafesi doğrudan 1 - kosinüs benzerliğine karşılık gelir.
+    await transaction.run(
+      'CREATE INDEX IF NOT EXISTS idx_document_chunks_embedding ON document_chunks USING hnsw (embedding vector_cosine_ops)'
+    ).catch(() => {
+      // Uzantı var ama indeks oluşturulamadıysa (ör. yetersiz bellek) arama
+      // yine çalışır, yalnızca yavaşlar. Şema hazırlığı bu yüzden durmaz.
+      logger.warn('document_chunks HNSW indeksi oluşturulamadı; arama indekssiz çalışacak.');
+    });
+  }
+
   await transaction.run(`
     CREATE TABLE IF NOT EXISTS audit_logs (
       id ${id},
@@ -304,6 +388,26 @@ async function createCoreTables(transaction: QueryExecutor): Promise<void> {
       content TEXT NOT NULL,
       created_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
+  `);
+  await transaction.run(`
+    CREATE TABLE IF NOT EXISTS dataset_intelligence (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT REFERENCES saas_organizations(id) ON DELETE CASCADE,
+      dataset_id TEXT NOT NULL,
+      profile_version INTEGER NOT NULL,
+      profile TEXT NOT NULL,
+      classification TEXT NOT NULL,
+      quality TEXT NOT NULL,
+      user_override_type TEXT,
+      user_override_by TEXT,
+      user_override_at ${timestamp},
+      created_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await transaction.run(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dataset_intelligence_org_dataset 
+    ON dataset_intelligence(organization_id, dataset_id)
   `);
 
   for (const table of BUSINESS_TABLES) await addColumn(transaction, table, 'organization_id', 'TEXT');
@@ -523,7 +627,7 @@ async function createSaasTables(transaction: QueryExecutor): Promise<void> {
       id TEXT PRIMARY KEY,
       organization_id TEXT NOT NULL REFERENCES saas_organizations(id) ON DELETE CASCADE,
       email TEXT NOT NULL,
-      request_kind TEXT NOT NULL CHECK (request_kind IN ('chat', 'analysis_interpretation')),
+      request_kind TEXT NOT NULL CHECK (request_kind IN ('chat', 'analysis_interpretation', 'embedding', 'nlq')),
       provider TEXT NOT NULL,
       model TEXT NOT NULL,
       input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
@@ -540,6 +644,17 @@ async function createSaasTables(transaction: QueryExecutor): Promise<void> {
   await transaction.run('CREATE INDEX IF NOT EXISTS idx_entitlements_org_active ON organization_entitlements(organization_id, entitlement_type, enabled, expires_at)');
   await transaction.run('CREATE INDEX IF NOT EXISTS idx_billing_record_scopes_org ON billing_record_scopes(organization_id, record_type)');
   await transaction.run('CREATE INDEX IF NOT EXISTS idx_ai_provider_usage_org_created ON ai_provider_usage(organization_id, created_at)');
+  // Mevcut kurulumlarda request_kind kontrolü 'embedding' değerini tanımıyordu.
+  // PostgreSQL'de kısıt yerinde genişletilebilir; SQLite'ta kısıt tablo ile
+  // birlikte yaratıldığından eski geliştirme veri tabanları gömme kullanım
+  // kaydını atlar (kayıt yazımı zaten hata toleranslıdır).
+  if (transaction.dialect === 'postgres') {
+    await transaction.run('ALTER TABLE ai_provider_usage DROP CONSTRAINT IF EXISTS ai_provider_usage_request_kind_check');
+    await transaction.run(
+      `ALTER TABLE ai_provider_usage ADD CONSTRAINT ai_provider_usage_request_kind_check
+       CHECK (request_kind IN ('chat', 'analysis_interpretation', 'embedding', 'nlq'))`
+    );
+  }
   await transaction.run(`
     INSERT INTO billing_record_scopes (record_id, organization_id, record_type, provider_token_hash)
     SELECT id, organization_id, 'subscription_checkout', provider_token FROM billing_checkouts

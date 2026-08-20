@@ -210,15 +210,50 @@ export class BIEngine {
     const warningCount = riskSignals.filter((s) => s.severity === 'WARNING').length;
     const opportunityCount = opportunitySignals.length;
 
-    let overallHealthStatus: 'EXCELLENT' | 'STABLE' | 'AT_RISK' | 'CRITICAL' = 'EXCELLENT';
-    if (criticalCount >= 2) overallHealthStatus = 'CRITICAL';
+    /**
+     * Hangi kuralların gerçekten çalışabildiği.
+     *
+     * ÖNEMLİ: Sağlık durumu eskiden 'EXCELLENT' değerinden başlıyor ve yalnızca
+     * risk bulunursa kötüleşiyordu. Yani hiçbir girdi olmayan bir dosyada —
+     * iade oranı yok, çıkış oranı yok, kâr marjı yok — sistem sıfır kural
+     * değerlendirip yine de "Mükemmel" diyordu. Bir işletme sahibi bunu
+     * "işlerim yolunda" diye okur; oysa doğru cümle "değerlendirecek veri
+     * bulamadım"dır. Kanıtın yokluğu, sağlığın kanıtı değildir.
+     */
+    const evaluatedRules = [
+      Boolean(input.skuInventory && input.skuInventory.length > 0) || input.inventoryDays !== undefined,
+      input.profitMarginPct !== undefined,
+      input.roas !== undefined,
+      input.returnRatePct !== undefined,
+      input.cashFlow30dForecast !== undefined,
+      input.churnRatePct !== undefined,
+      Boolean(input.nlpTopComplaint),
+      input.salesGrowthVsLastWeekPct !== undefined
+    ].filter(Boolean).length;
+
+    let overallHealthStatus: BIEngineEvaluationResult['overallHealthStatus'];
+    if (evaluatedRules === 0) overallHealthStatus = 'UNKNOWN';
+    else if (criticalCount >= 2) overallHealthStatus = 'CRITICAL';
     else if (criticalCount === 1 || warningCount >= 2) overallHealthStatus = 'AT_RISK';
     else if (warningCount === 1) overallHealthStatus = 'STABLE';
+    else overallHealthStatus = 'EXCELLENT';
+
+    // Hangi girdilerin eksik olduğunu söyleyebilmek için: kullanıcı ne
+    // yüklerse daha fazla kural çalışacağını bilmeli.
+    const missingInputs: string[] = [];
+    if (!input.skuInventory?.length && input.inventoryDays === undefined) missingInputs.push('stok gün sayısı veya SKU stok listesi');
+    if (input.profitMarginPct === undefined) missingInputs.push('kâr marjı (ciro ve maliyet kolonu)');
+    if (input.returnRatePct === undefined) missingInputs.push('iade oranı');
+    if (input.churnRatePct === undefined) missingInputs.push('müşteri kayıp oranı');
+    if (input.cashFlow30dForecast === undefined) missingInputs.push('30 günlük nakit akışı');
+    if (!input.nlpTopComplaint) missingInputs.push('müşteri yorumları');
 
     return {
       riskSignals,
       opportunitySignals,
       overallHealthStatus,
+      evaluatedRules,
+      missingInputs,
       summaryCounts: {
         criticalCount,
         warningCount,

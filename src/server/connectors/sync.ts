@@ -12,10 +12,18 @@ import {
 } from '../../lib/connectorSyncDb';
 import logger from '../../lib/logger';
 import { decryptConnectorConfig } from '../../lib/secrets';
-import { fetchPublicJson } from '../../lib/safeFetch';
-import { jsonValueToCsv } from '../datasets/normalize';
+import { fetchPublicJson, fetchPublicJsonWithOptions } from '../../lib/safeFetch';
+import { jsonValueToCsv, recordsToCsv } from '../datasets/normalize';
 import { evaluateKpisForOrganization } from '../kpis/service';
 import { queryPostgresAsCsv } from './postgres';
+import { collectRestRecords, parseRestAuthConfig, RestAuthError } from './restAuth';
+import {
+  AccountingBindingError,
+  parseAccountingBinding,
+  transformSyncedContentToCanonical
+} from '../accounting/connectorBinding';
+import { parseCsv } from '../ml/parser';
+import { refreshDatasetIntelligence } from '../intelligence/persist';
 import { deliverBusinessAlert } from '../../lib/notificationChannels';
 
 export type ConnectorSyncTrigger = 'manual' | 'scheduled';
@@ -97,7 +105,7 @@ export async function synchronizeConnector(options: {
     );
   }
   const { connection, leaseId } = lease;
-  if (!['api', 'postgresql'].includes(connection.type)) {
+  if (!['api', 'rest_auth', 'postgresql'].includes(connection.type)) {
     await releaseConnectorSyncLease(organizationId, connectionId, leaseId);
     throw new ConnectorSynchronizationError('CONNECTOR_NOT_IMPLEMENTED', 'Bu konnektör tipi desteklenmiyor.', 501);
   }
@@ -119,7 +127,36 @@ export async function synchronizeConnector(options: {
     }
 
     let normalized: ReturnType<typeof jsonValueToCsv>;
-    if (connection.type === 'postgresql') {
+    if (connection.type === 'rest_auth') {
+      // Kimlik doğrulamalı REST: sayfalar toplanır, kayıtlar tabloya çevrilir.
+      // Sayfa/kayıt sınırına takılan bir çekim sessizce eksik kalmasın diye
+      // uyarı olarak günlüğe yazılır.
+      try {
+        const restConfig = parseRestAuthConfig(config);
+        const collected = await collectRestRecords(restConfig, {
+          fetchJson: fetchPublicJsonWithOptions,
+          signal: options.signal
+        });
+        if (collected.truncated) {
+          logger.warn('Kimlik doğrulamalı REST çekimi sınıra takıldı; veri eksik olabilir.', {
+            connectionId, organizationId, pages: collected.pagesFetched
+          });
+        }
+        normalized = recordsToCsv(collected.records, { sourceLabel: 'REST' });
+      } catch (error) {
+        if (options.signal?.aborted) throw new ConnectorSynchronizationError('CONNECTOR_SYNC_CANCELLED', 'Veri yenileme işlemi durduruldu.', 503);
+        // RestAuthError mesajları bu modülde yazıldığı için kullanıcıya
+        // doğrudan gösterilebilir; içlerinde kimlik bilgisi taşınmaz.
+        // Diğer hatalar filtreden geçirilir.
+        throw new ConnectorSynchronizationError(
+          error instanceof RestAuthError ? error.code : 'REST_AUTH_SOURCE_UNAVAILABLE',
+          error instanceof RestAuthError
+            ? error.message.slice(0, 500)
+            : publicSourceMessage(error, 'Kimlik doğrulamalı REST kaynağından veri alınamadı.'),
+          502
+        );
+      }
+    } else if (connection.type === 'postgresql') {
       try {
         normalized = await queryPostgresAsCsv(config, options.signal);
       } catch (error) {
@@ -151,7 +188,34 @@ export async function synchronizeConnector(options: {
       }
     }
 
-    const filename = `${String(connection.name).replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 80)}_ingest.csv`;
+    // ── Muhasebe bağlaması ───────────────────────────────────────────────
+    // Bağlantı bir muhasebe kaynağı olarak işaretlendiyse ham veri değil,
+    // kanonik muhasebe veri seti kaydedilir; kullanıcı her senkrondan sonra
+    // eşlemeyi elle tetiklemek zorunda kalmaz.
+    let accountingProfileKey: string | null = null;
+    let accountingWarnings: string[] = [];
+    try {
+      const binding = parseAccountingBinding((config as Record<string, unknown>).accounting);
+      if (binding) {
+        const headers = parseCsv(normalized.csv)[0] ?? [];
+        const transformed = transformSyncedContentToCanonical(normalized.csv, binding, headers);
+        normalized = {
+          csv: transformed.csv,
+          rowCount: transformed.rowCount,
+          columnCount: transformed.columnCount
+        };
+        accountingProfileKey = transformed.profileKey;
+        accountingWarnings = transformed.warnings;
+      }
+    } catch (error) {
+      if (error instanceof AccountingBindingError) {
+        throw new ConnectorSynchronizationError(error.code, error.message, 422);
+      }
+      throw error;
+    }
+
+    const suffix = accountingProfileKey || (config as Record<string, unknown>).accounting ? '_muhasebe' : '_ingest';
+    const filename = `${String(connection.name).replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 80)}${suffix}.csv`;
     const finishedAt = new Date().toISOString();
     const state = await finalizeConnectorSyncSuccess(
       organizationId,
@@ -181,6 +245,10 @@ export async function synchronizeConnector(options: {
       );
     }
 
+    // Eşitleme mevcut veri setinin **içeriğini değiştirir**; tür sınıflandırması
+    // da yeniden hesaplanmalı, yoksa eski içeriğe ait profil kalır.
+    await refreshDatasetIntelligence(organizationId, state.datasetId, filename, normalized.csv);
+
     await evaluateKpisForOrganization(organizationId, actorEmail, { ipAddress: options.ipAddress || trigger })
       .catch((error) => logger.warn('Veri eşitlemesi sonrası KPI değerlendirmesi tamamlanamadı.', {
         connectionId,
@@ -192,7 +260,9 @@ export async function synchronizeConnector(options: {
       addAuditLog(
         organizationId,
         trigger === 'scheduled' ? 'Scheduled Data Sync Completed' : 'Data Ingested',
-        `${connection.type === 'postgresql' ? 'PostgreSQL' : 'REST'} konnektörü eşitlendi: ${connection.name} (${normalized.rowCount} satır, ${normalized.columnCount} kolon)`,
+        `${connection.type === 'postgresql' ? 'PostgreSQL' : 'REST'} konnektörü eşitlendi: ${connection.name} (${normalized.rowCount} satır, ${normalized.columnCount} kolon)` +
+          (accountingProfileKey ? ` [muhasebe şablonu: ${accountingProfileKey}]` : '') +
+          (accountingWarnings.length > 0 ? ` [${accountingWarnings.join(' ')}]` : ''),
         options.ipAddress || trigger,
         actorEmail
       )

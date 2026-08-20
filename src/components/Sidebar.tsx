@@ -16,7 +16,8 @@ import {
   CreditCard,
   Gauge,
   ChevronDown,
-  Sparkles
+  Sparkles,
+  FileSpreadsheet
 } from 'lucide-react';
 import { ViewState, User, OrganizationMembership } from '../types';
 import { cn } from '../lib/utils';
@@ -53,6 +54,7 @@ export default function Sidebar({
       label: 'Veriler ve Sonuçlar',
       items: [
         { id: 'import', label: 'Verilerim', helper: 'Dosya yükleyin ve düzenleyin', icon: Upload },
+        { id: 'accounting', label: 'Muhasebe Aktar', helper: 'Muhasebe programı dosyanızı aktarın', icon: FileSpreadsheet },
         { id: 'dashboard', label: 'Sonuçları Gör', helper: 'Grafiklerle genel durumu görün', icon: LayoutDashboard },
         { id: 'decisions', label: 'Hedefler ve Uyarılar', helper: 'Hedeflerinizi takip edin', icon: Gauge },
         { id: 'chat', label: 'Asistana Sor', helper: 'Verileriniz hakkında soru sorun', icon: MessageSquare },

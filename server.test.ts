@@ -151,7 +151,10 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     expect(reusedToken.status).toBe(401);
   });
 
-  it('rotates refresh tokens and revokes the token family when an old token is reused', async () => {
+  it('es zamanli yenilemede oturumu kapatmaz, gercek yeniden kullanimda aileyi kapatir', async () => {
+    // Iki davranis ayni kod yolundan gecer ve karistirilmasi kolaydir:
+    //  - Iki sekme ayni anda yenilerse bu bir yaristir, oturum yasamali.
+    //  - Calinan bir token cok sonra kullanilirsa aile kapanmali.
     const email = `refresh-${Date.now()}@enterprise.com`;
     await request(app).post('/api/register').send({ email, name: 'Refresh Test', password: 'securePassword123' }).expect(201);
     const login = await request(app).post('/api/login').send({ email, password: 'securePassword123' }).expect(200);
@@ -160,14 +163,43 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     expect(rotated.status).toBe(200);
     expect(rotated.body.refreshToken).not.toBe(login.body.refreshToken);
 
-    const reuse = await request(app).post('/api/refresh').send({ refreshToken: login.body.refreshToken });
-    expect(reuse.status).toBe(401);
-    expect(reuse.body.error.code).toBe('REFRESH_TOKEN_REUSE');
+    // Tolerans penceresi icinde tekrar: 409, oturum saglam.
+    const raced = await request(app).post('/api/refresh').send({ refreshToken: login.body.refreshToken });
+    expect(raced.status).toBe(409);
+    expect(raced.body.error.code).toBe('REFRESH_IN_PROGRESS');
+    await request(app).get('/api/me').set('Authorization', `Bearer ${rotated.body.token}`).expect(200);
+
+    // Pencere disinda ayni tekrar: aile kapanir ve tum oturum duser.
+    const onceki = process.env.REFRESH_REUSE_GRACE_MS;
+    process.env.REFRESH_REUSE_GRACE_MS = '0';
+    try {
+      const reuse = await request(app).post('/api/refresh').send({ refreshToken: login.body.refreshToken });
+      expect(reuse.status).toBe(401);
+      expect(reuse.body.error.code).toBe('REFRESH_TOKEN_REUSE');
+      await request(app).get('/api/me').set('Authorization', `Bearer ${rotated.body.token}`).expect(401);
+    } finally {
+      if (onceki === undefined) delete process.env.REFRESH_REUSE_GRACE_MS;
+      else process.env.REFRESH_REUSE_GRACE_MS = onceki;
+    }
+  });
+
+  it('cikis yalnizca bu cihazi kapatir, diger cihaz calismaya devam eder', async () => {
+    // Olculdu: cikis tum aileleri kapatiyordu; telefondan cikan kullanicinin
+    // masaustu oturumu da aninda dusuyordu.
+    const email = `logout-scope-${Date.now()}@enterprise.com`;
+    await request(app).post('/api/register').send({ email, name: 'Logout Test', password: 'securePassword123' }).expect(201);
+    const telefon = await request(app).post('/api/login').send({ email, password: 'securePassword123' }).expect(200);
+    const masaustu = await request(app).post('/api/login').send({ email, password: 'securePassword123' }).expect(200);
 
     await request(app)
-      .get('/api/me')
-      .set('Authorization', `Bearer ${rotated.body.token}`)
-      .expect(401);
+      .post('/api/logout')
+      .set('Authorization', `Bearer ${telefon.body.token}`)
+      .send({ refreshToken: telefon.body.refreshToken })
+      .expect(204);
+
+    // Masaustu oturumu ayakta.
+    await request(app).get('/api/me').set('Authorization', `Bearer ${masaustu.body.token}`).expect(200);
+    await request(app).post('/api/refresh').send({ refreshToken: masaustu.body.refreshToken }).expect(200);
   });
 
   it('revokes existing sessions and issues a fresh token family after a password change', async () => {
@@ -825,6 +857,87 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     expect(pluralAlias.body.some((dataset: { id: number }) => dataset.id === firstId)).toBe(true);
   });
 
+  it('refuses to forecast a column that is not a numeric business measure', async () => {
+    // Olculdu: "temsilci" (Temsilci-1..25 gibi isimler) hedef verildiginde
+    // sistem sessizce bir tahmin donduruyordu. Dayanagi olmayan bir sayi,
+    // karar verilebilirmis izlenimi yarattigi icin en kotu ciktidir.
+    const email = `nonmeasure-${Date.now()}@enterprise.com`;
+    await request(app).post('/api/register').send({ email, name: 'Non Measure', password: 'securePassword123' });
+    const login = await request(app).post('/api/login').send({ email, password: 'securePassword123' });
+    const authorization = `Bearer ${login.body.token}`;
+    const csv = ['tarih,tutar,temsilci'];
+    for (let index = 1; index <= 10; index += 1) {
+      csv.push(`2026-01-${String(index).padStart(2, '0')},${index * 100},Temsilci-${index}`);
+    }
+    await request(app)
+      .post('/api/upload')
+      .set('Authorization', authorization)
+      .attach('file', Buffer.from(csv.join('\n')), 'temsilci.csv');
+
+    const before = (await getUsage(login.body.organization.organization_id)).counters.ml_runs;
+    const response = await request(app)
+      .post('/api/ml/analyze')
+      .set('Authorization', authorization)
+      .send({ target_column: 'temsilci', periods: 3 });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe('TARGET_COLUMN_NOT_MEASURABLE');
+    expect(response.body.error.details.forecastableColumns).toContain('tutar');
+    expect(response.body.error.details.forecastableColumns).not.toContain('temsilci');
+    // Reddedilen istek kota harcamamali.
+    expect((await getUsage(login.body.organization.organization_id)).counters.ml_runs).toBe(before);
+  });
+
+  it('serves a repeated identical analysis from cache without spending another ML run', async () => {
+    // "Gelecek Tahmini" ekrani acilisita tahmini kendiliginden calistiriyor.
+    // Onbellek olmasaydi her sekme ziyareti bir kota tuketirdi.
+    const email = `analysis-cache-${Date.now()}@enterprise.com`;
+    await request(app).post('/api/register').send({ email, name: 'Analysis Cache', password: 'securePassword123' });
+    const login = await request(app).post('/api/login').send({ email, password: 'securePassword123' });
+    const authorization = `Bearer ${login.body.token}`;
+    const csv = ['date,revenue'];
+    for (let index = 1; index <= 12; index += 1) csv.push(`2026-01-${String(index).padStart(2, '0')},${index * 100}`);
+    await request(app)
+      .post('/api/upload')
+      .set('Authorization', authorization)
+      .attach('file', Buffer.from(csv.join('\n')), 'cache.csv');
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      if (String(url).endsWith('/analyze')) return new Response('unavailable', { status: 503 });
+      return originalFetch(url as any);
+    }));
+
+    try {
+      const first = await request(app)
+        .post('/api/ml/analyze')
+        .set('Authorization', authorization)
+        .send({ target_column: 'revenue', periods: 2 });
+      expect(first.status).toBe(200);
+      const usageAfterFirst = (await getUsage(login.body.organization.organization_id)).counters.ml_runs;
+
+      const second = await request(app)
+        .post('/api/ml/analyze')
+        .set('Authorization', authorization)
+        .send({ target_column: 'revenue', periods: 2 });
+      expect(second.status).toBe(200);
+      expect(second.body.cached).toBe(true);
+      expect(second.body.analysisRunId).toBe(first.body.analysisRunId);
+      expect((await getUsage(login.body.organization.organization_id)).counters.ml_runs).toBe(usageAfterFirst);
+
+      // Farkli ufuk farkli anahtardir: yeniden hesaplanir ve kota harcanir.
+      const different = await request(app)
+        .post('/api/ml/analyze')
+        .set('Authorization', authorization)
+        .send({ target_column: 'revenue', periods: 3 });
+      expect(different.status).toBe(200);
+      expect(different.body.cached).toBeUndefined();
+      expect((await getUsage(login.body.organization.organization_id)).counters.ml_runs).toBe(usageAfterFirst + 1);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
+
   it('persists validated ML analyses and exports the exact saved run', async () => {
     const email = `analysis-${Date.now()}@enterprise.com`;
     await request(app).post('/api/register').send({ email, name: 'Analysis User', password: 'securePassword123' });
@@ -886,15 +999,20 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     }
   });
 
-  it('refunds a reserved ML run when the model service fails', async () => {
-    const email = `analysis-failure-${Date.now()}@enterprise.com`;
-    await request(app).post('/api/register').send({ email, name: 'Analysis Failure', password: 'securePassword123' });
+  it('falls back to the built-in engine when the model service is unreachable, and labels it', async () => {
+    // Sözleşme: altyapı hatası (5xx / ulaşılamama) analizi düşürmez, yerleşik
+    // motora düşer — ama sonucun hangi motordan geldiği gizlenmez ve iş
+    // gerçekten yapıldığı için kota tüketilir.
+    const email = `analysis-fallback-${Date.now()}@enterprise.com`;
+    await request(app).post('/api/register').send({ email, name: 'Analysis Fallback', password: 'securePassword123' });
     const login = await request(app).post('/api/login').send({ email, password: 'securePassword123' });
     const authorization = `Bearer ${login.body.token}`;
+    const csv = ['date,revenue'];
+    for (let index = 1; index <= 14; index += 1) csv.push(`2026-01-${String(index).padStart(2, '0')},${100 + index * 10}`);
     await request(app)
       .post('/api/upload')
       .set('Authorization', authorization)
-      .attach('file', Buffer.from('date,revenue\n2026-01-01,100\n2026-01-02,120\n2026-01-03,140\n2026-01-04,160\n2026-01-05,180'), 'failure.csv');
+      .attach('file', Buffer.from(csv.join('\n')), 'fallback.csv');
 
     const originalFetch = globalThis.fetch;
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
@@ -906,11 +1024,43 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
         .post('/api/ml/analyze')
         .set('Authorization', authorization)
         .send({ target_column: 'revenue', periods: 2 });
+
+      expect(response.status).toBe(200);
+      expect(response.body.engine).toBe('builtin');
+      expect(response.body.warnings.some((warning: string) => warning.startsWith('YEDEK_MOTOR'))).toBe(true);
+      // Yerleşik motor da gerçek hold-out doğrulaması yapar.
+      expect(response.body.forecast.metrics.validation_method).toBe('chronological_holdout');
+      expect(response.body.forecast.metrics.test_rows).toBeGreaterThan(0);
+      expect((await getUsage(login.body.organization.organization_id)).counters.ml_runs).toBe(1);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
+
+  it('refunds a reserved ML run when the model service rejects the data', async () => {
+    // Veri hatasında (4xx) yedeğe düşmek gerçek sorunu gizlerdi: hata yüzeye
+    // çıkar ve rezerve edilen kota iade edilir.
+    const email = `analysis-failure-${Date.now()}@enterprise.com`;
+    await request(app).post('/api/register').send({ email, name: 'Analysis Failure', password: 'securePassword123' });
+    const login = await request(app).post('/api/login').send({ email, password: 'securePassword123' });
+    const authorization = `Bearer ${login.body.token}`;
+    await request(app)
+      .post('/api/upload')
+      .set('Authorization', authorization)
+      .attach('file', Buffer.from('date,revenue\n2026-01-01,100\n2026-01-02,120\n2026-01-03,140\n2026-01-04,160\n2026-01-05,180'), 'failure.csv');
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      if (String(url).endsWith('/analyze')) return new Response('unprocessable', { status: 422 });
+      return originalFetch(url as any);
+    }));
+    try {
+      const response = await request(app)
+        .post('/api/ml/analyze')
+        .set('Authorization', authorization)
+        .send({ target_column: 'revenue', periods: 2 });
       expect(response.status).toBe(502);
-      expect(response.body.error).toMatchObject({
-        code: 'ML_SERVICE_ERROR',
-        message: 'ML servisi analizi tamamlayamadı.'
-      });
+      expect(response.body.error.code).toBe('ML_SERVICE_ERROR');
       expect((await getUsage(login.body.organization.organization_id)).counters.ml_runs).toBe(0);
     } finally {
       vi.stubGlobal('fetch', originalFetch);

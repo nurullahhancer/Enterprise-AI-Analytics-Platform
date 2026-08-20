@@ -1,9 +1,9 @@
 import {
+  columnToDates,
+  columnToNumbers,
   formatDateOnly,
   inferColumnKind,
-  parseCsv,
-  parseFlexibleDate,
-  toNumber
+  parseCsv
 } from '../ml/parser';
 
 export const ETL_OPERATIONS = ['imputation', 'type_sync', 'anomaly_clean', 'dataset_merge'] as const;
@@ -47,16 +47,28 @@ export function transformCsv(content: string, requestedOperations: string[]): Et
   let rows = parsed.slice(1).map((row) => headers.map((_, index) => (row[index] ?? '').trim()));
   if (rows.length === 0) throw new Error('Dönüştürülecek veri satırı bulunamadı.');
 
+  /**
+   * Her kolonun sayısal karşılığı **bir kez**, kolon bütünü için çözülür.
+   *
+   * Ölçüldü: `type_sync` adımı satır satır çeviriyordu ve "1.234" değerini
+   * 1234 diye yeniden yazıyordu. Bu adımın çıktısı yeni bir veri seti olarak
+   * **kaydedildiği** için hata kalıcıydı: ayrıştırıcı sonradan düzeltilse bile
+   * kullanıcının "temizlenmiş" dosyasındaki sayılar 1000 kat şişmiş kalıyordu.
+   */
+  const columnNumbers = headers.map((_, index) => columnToNumbers(rows.map((row) => row[index] ?? '')));
+  // Tarih kolonlarında gün/ay sırası da bir kez, kolon bütünüyle çözülür.
+  // `type_sync` çıktıyı **kaydettiği** için buradaki bir yanlış okuma kalıcıdır.
+  const columnDates = headers.map((_, index) => columnToDates(rows.map((row) => row[index] ?? '')));
   const kinds = headers.map((header, index) => {
     const values = rows.map((row) => row[index]);
-    return inferColumnKind(header, values, values.map(toNumber).filter((value): value is number => value !== null));
+    return inferColumnKind(header, values, columnNumbers[index].filter((value): value is number => value !== null));
   });
 
   let filledCells = 0;
   if (operations.includes('imputation')) {
     kinds.forEach((kind, columnIndex) => {
       if (kind !== 'numeric' && kind !== 'currency') return;
-      const values = rows.map((row) => toNumber(row[columnIndex])).filter((value): value is number => value !== null);
+      const values = columnNumbers[columnIndex].filter((value): value is number => value !== null);
       if (values.length === 0) return;
       const median = quantile(values, 0.5);
       rows.forEach((row) => {
@@ -69,14 +81,16 @@ export function transformCsv(content: string, requestedOperations: string[]): Et
   }
 
   if (operations.includes('type_sync')) {
-    rows = rows.map((row) => row.map((value, columnIndex) => {
+    rows = rows.map((row, rowIndex) => row.map((value, columnIndex) => {
       const kind = kinds[columnIndex];
       if (kind === 'numeric' || kind === 'currency') {
-        const number = toNumber(value);
-        return number === null ? value.trim() : String(number);
+        // Doldurma (imputation) satır değerini değiştirmiş olabilir; kolon
+        // kararı yine de geçerlidir çünkü doldurulan değer zaten sayıdır.
+        const number = value.trim() === '' ? null : columnNumbers[columnIndex][rowIndex] ?? Number(value);
+        return number === null || !Number.isFinite(number) ? value.trim() : String(number);
       }
       if (kind === 'datetime') {
-        const date = parseFlexibleDate(value);
+        const date = columnDates[columnIndex][rowIndex];
         return date ? formatDateOnly(date) : value.trim();
       }
       return value.trim();
@@ -87,16 +101,16 @@ export function transformCsv(content: string, requestedOperations: string[]): Et
   if (operations.includes('anomaly_clean') && rows.length >= 4) {
     const bounds = kinds.map((kind, columnIndex) => {
       if (kind !== 'numeric' && kind !== 'currency') return null;
-      const values = rows.map((row) => toNumber(row[columnIndex])).filter((value): value is number => value !== null);
+      const values = columnNumbers[columnIndex].filter((value): value is number => value !== null);
       if (values.length < 4) return null;
       const q1 = quantile(values, 0.25);
       const q3 = quantile(values, 0.75);
       const iqr = q3 - q1;
       return iqr === 0 ? null : { min: q1 - 1.5 * iqr, max: q3 + 1.5 * iqr };
     });
-    rows = rows.filter((row) => bounds.every((bound, index) => {
+    rows = rows.filter((row, rowIndex) => bounds.every((bound, index) => {
       if (!bound) return true;
-      const value = toNumber(row[index]);
+      const value = columnNumbers[index][rowIndex] ?? null;
       return value === null || (value >= bound.min && value <= bound.max);
     }));
   }

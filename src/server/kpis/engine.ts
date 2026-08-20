@@ -4,7 +4,7 @@ import {
   KpiEvaluationValues,
   KpiThresholdType
 } from '../../lib/kpiDb';
-import { inferColumnKind, normalizeLabel, parseCsv, toNumber } from '../ml/parser';
+import { columnToNumbers, inferColumnKind, normalizeLabel, parseCsv } from '../ml/parser';
 
 export interface PreparedKpiDataset {
   headers: string[];
@@ -54,7 +54,7 @@ export function inspectKpiColumns(dataset: PreparedKpiDataset): KpiColumnInspect
     const nonEmpty = dataset.rows
       .map((row) => row[index] ?? '')
       .filter((value) => value.trim().length > 0);
-    const numericValues = nonEmpty.map(toNumber).filter((value): value is number => value !== null);
+    const numericValues = columnToNumbers(nonEmpty).filter((value): value is number => value !== null);
     const type = inferColumnKind(name, nonEmpty, numericValues);
     if (type === 'numeric' || type === 'currency') {
       numericColumns.push({ name, nonEmptyCount: nonEmpty.length });
@@ -94,8 +94,16 @@ export function evaluateKpiDefinition(
     value = nonEmptyValues.length;
     rowCount = nonEmptyValues.length;
   } else {
-    const numericValues = nonEmptyValues
-      .map(toNumber)
+    /**
+     * Ondalık ayracı kararı **kolon bütünü** için bir kez verilir.
+     *
+     * Ölçüldü: satır satır yorumlandığında "12.50" ondalık, "1.234" binlik
+     * ayracı sanılıyordu; aynı kolonun toplamı 47,934 yerine 4.677,3 çıkıyor,
+     * "azami 100" eşiği sözde aşılıyor ve kullanıcıya gerçek olmayan bir
+     * eşik ihlali bildirimi ile webhook gidiyordu. Uydurma bir alarm,
+     * eksik bir özellikten daha çok güven kaybettirir.
+     */
+    const numericValues = columnToNumbers(nonEmptyValues)
       .filter((item): item is number => item !== null);
     const columnType = inferColumnKind(definition.columnName, nonEmptyValues, numericValues);
     if (columnType === 'id') {

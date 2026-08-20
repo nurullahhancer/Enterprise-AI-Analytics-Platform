@@ -24,6 +24,8 @@ import chatRouter from './src/server/routes/chat';
 import enterpriseRouter from './src/server/routes/enterprise';
 import saasRouter from './src/server/routes/saas';
 import kpiRouter from './src/server/routes/kpis';
+import nlqRouter from './src/server/routes/nlq';
+import accountingRouter from './src/server/routes/accounting';
 
 async function startServer() {
   validateProductionConfiguration();
@@ -32,13 +34,22 @@ async function startServer() {
   const PORT = Number(process.env.PORT || 3010);
   const production = process.env.NODE_ENV === 'production';
   const allowedOrigins = new Set(
-    [process.env.APP_URL, ...(process.env.ALLOWED_ORIGINS || '').split(',')]
+    [
+      process.env.APP_URL,
+      ...(process.env.ALLOWED_ORIGINS || '').split(','),
+      `http://localhost:${PORT}`,
+      `http://127.0.0.1:${PORT}`,
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      'http://localhost:3010',
+      'http://127.0.0.1:3010',
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      'capacitor://localhost'
+    ]
       .map((value) => value?.trim().replace(/\/+$/, ''))
       .filter((value): value is string => Boolean(value))
   );
-  if (!production) {
-    ['http://localhost:5173', 'http://127.0.0.1:5173', 'capacitor://localhost'].forEach((origin) => allowedOrigins.add(origin));
-  }
 
   app.disable('x-powered-by');
   const trustProxy = Number(process.env.TRUST_PROXY_HOPS || 0);
@@ -55,9 +66,11 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    const cspScriptSrc = production ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+    const cspConnectSrc = production ? "connect-src 'self'" : "connect-src 'self' ws: wss: http: https: data: blob:";
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+      `default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; ${cspScriptSrc}; ${cspConnectSrc}`
     );
     if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 
@@ -153,6 +166,8 @@ async function startServer() {
   app.use('/api/chat',      authenticateJWT, chatRouter);
   app.use('/api/enterprise', authenticateJWT, enterpriseRouter);
   app.use('/api/kpis',      authenticateJWT, kpiRouter);
+  app.use('/api/nlq',       authenticateJWT, nlqRouter);       // /api/nlq/columns, /api/nlq/query
+  app.use('/api/accounting', authenticateJWT, accountingRouter); // /api/accounting/profiles, /preview, /import
 
   app.use(['/api', '/reports'], (_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Endpoint bulunamadı.' } });

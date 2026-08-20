@@ -633,7 +633,7 @@ export async function refundUsage(organizationId: string, metric: UsageMetric, q
 export async function recordAiProviderUsage(input: {
   organizationId: string;
   email: string;
-  requestKind: 'chat' | 'analysis_interpretation';
+  requestKind: 'chat' | 'analysis_interpretation' | 'embedding' | 'nlq';
   provider: string;
   model: string;
   inputTokens: number;

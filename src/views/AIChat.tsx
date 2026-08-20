@@ -1,9 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Bot, User as UserIcon, Sparkles, AlertTriangle, CreditCard, History, Plus, Trash2, X, MessageSquare, Clock } from 'lucide-react';
-import { ChatMessage } from '../types';
+import { Send, Bot, User as UserIcon, Sparkles, AlertTriangle, CreditCard, History, Plus, Trash2, X, MessageSquare, Clock, FileText } from 'lucide-react';
+import { ChatMessage, ChatSource } from '../types';
 import { cn } from '../lib/utils';
 import { apiFetch, authHeaders, getApiUrl, jsonHeaders } from '../lib/api';
 import MarkdownContent from '../components/MarkdownContent';
+import DataQuery from '../components/DataQuery';
 
 interface QuotaDetails { resetAt?: string; used?: number; limit?: number; scope?: string }
 class ChatRequestError extends Error {
@@ -25,15 +26,21 @@ export default function AIChat({
   setMessages,
   onOpenBilling,
   canManageBilling = false,
+  pendingPrompt,
+  onClearPendingPrompt,
 }: { 
   messages: ChatMessage[], 
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>,
   onOpenBilling?: () => void,
   canManageBilling?: boolean,
+  pendingPrompt?: string | null,
+  onClearPendingPrompt?: () => void,
 }) {
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [chatMode, setChatMode] = useState<'dataset' | 'rag'>('dataset');
+  // 'nlq' modu sohbet akışını değil, deterministik sorgu panelini gösterir:
+  // cevabı model değil, doğrulanmış plan üretir.
+  const [chatMode, setChatMode] = useState<'dataset' | 'rag' | 'nlq'>('dataset');
   const [quotaError, setQuotaError] = useState<{ message: string; code: string; details?: QuotaDetails } | null>(null);
   
   // Chat Session & History States
@@ -41,11 +48,23 @@ export default function AIChat({
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [sessions, setSessions] = useState<ChatSessionItem[]>([]);
   const [isLoadingSessions, setIsLoadingSessions] = useState(false);
+
+  // RAG alıntısı önizlemesi: kaynak rozetine tıklanınca açılan panel
+  const [activeSource, setActiveSource] = useState<ChatSource | null>(null);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const processedPromptRef = useRef<string | null>(null);
   
   // Theme check helper
   const [isDark, setIsDark] = useState(true);
+  /**
+   * Asistan açık mı? Ekran açılışta öğrenir ve durumu kullanıcıya **soru
+   * yazmadan önce** söyler. Eskiden kullanıcı sorusunu yazıyor, gönderiyor ve
+   * ancak o zaman "servis anahtarı yapılandırılmadı" diyen bir baloncuk
+   * görüyordu; ne olduğunu, kimin çözeceğini ve bu arada sistemin geri
+   * kalanının çalışıp çalışmadığını bilmiyordu.
+   */
+  const [aiDurum, setAiDurum] = useState<{ available: boolean; message: string | null } | null>(null);
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -86,6 +105,22 @@ export default function AIChat({
 
   useEffect(() => {
     fetchSessions();
+  }, []);
+
+  useEffect(() => {
+    let iptal = false;
+    (async () => {
+      try {
+        const res = await apiFetch(getApiUrl('/api/chat/availability'), { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!iptal) setAiDurum({ available: Boolean(data.available), message: data.message ?? null });
+      } catch {
+        // Durum öğrenilemediyse ekranı engellemeyiz; gönderim sırasındaki
+        // hata yolu zaten aynı mesajı verir.
+      }
+    })();
+    return () => { iptal = true; };
   }, []);
 
   // Select a past session and load its messages
@@ -210,7 +245,7 @@ export default function AIChat({
           if (trimmed.startsWith('data:')) {
             const dataStr = trimmed.slice(5).trim();
             if (dataStr === '[DONE]') continue;
-            let parsed: { token?: string; sessionId?: string; error?: string };
+            let parsed: { token?: string; sessionId?: string; error?: string; sources?: ChatSource[] };
             try {
               parsed = JSON.parse(dataStr);
             } catch {
@@ -220,6 +255,12 @@ export default function AIChat({
             if (parsed.sessionId && !activeSessionId) {
               setActiveSessionId(parsed.sessionId);
               fetchSessions();
+            }
+            if (Array.isArray(parsed.sources)) {
+              const sources = parsed.sources;
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId ? { ...msg, sources } : msg
+              ));
             }
             if (parsed.token) {
               if (!hasAddedAssistantMsg) {
@@ -270,6 +311,18 @@ export default function AIChat({
       setIsLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (pendingPrompt && pendingPrompt.trim()) {
+      if (processedPromptRef.current === pendingPrompt) return;
+      processedPromptRef.current = pendingPrompt;
+      const promptToSend = pendingPrompt.trim();
+      onClearPendingPrompt?.();
+      void handleSend(promptToSend);
+    } else if (!pendingPrompt) {
+      processedPromptRef.current = null;
+    }
+  }, [pendingPrompt]);
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -357,6 +410,20 @@ export default function AIChat({
               )}
             >
               Belgelerim
+            </button>
+            <button
+              type="button"
+              onClick={() => setChatMode('nlq')}
+              aria-pressed={chatMode === 'nlq'}
+              title="Doğal dil sorusunu doğrulanmış bir sorgu planına çevirir"
+              className={cn(
+                "rounded-md px-2.5 py-1 text-xs font-semibold transition-all",
+                chatMode === 'nlq'
+                  ? "bg-blue-600 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+              )}
+            >
+              Veriye Sor
             </button>
           </div>
         </div>
@@ -461,7 +528,10 @@ export default function AIChat({
         </div>
       )}
 
+      {chatMode === 'nlq' && <DataQuery />}
+
       {/* Messages */}
+      {chatMode !== 'nlq' && (
       <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain px-3 py-4 md:space-y-5 md:px-6 md:py-5">
         {/* Quick Prompts */}
         {messages.length <= 1 && (
@@ -531,6 +601,27 @@ export default function AIChat({
               >
                 {msg.role === 'assistant' ? <MarkdownContent content={msg.content} /> : msg.content}
               </div>
+
+              {msg.role === 'assistant' && msg.sources && msg.sources.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                    Kaynaklar
+                  </span>
+                  {msg.sources.map((source) => (
+                    <button
+                      key={`${msg.id}-${source.tag}`}
+                      type="button"
+                      onClick={() => setActiveSource(source)}
+                      title={`${source.filename} — parça ${source.chunkIndex + 1}`}
+                      className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 transition hover:border-blue-500 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-blue-500 dark:hover:text-blue-400"
+                    >
+                      <FileText className="h-3 w-3 shrink-0" />
+                      <span className="shrink-0">{source.tag}</span>
+                      <span className="truncate font-normal text-slate-500 dark:text-slate-400">{source.filename}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         ))}
@@ -553,9 +644,20 @@ export default function AIChat({
         )}
         <div ref={messagesEndRef} />
       </div>
+      )}
 
       {/* Input Bar */}
+      {chatMode !== 'nlq' && (
       <div className="sticky bottom-0 z-20 shrink-0 border-t border-slate-200 bg-white px-3 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] pt-3 shadow-md dark:border-slate-800 dark:bg-[#111827] md:px-6 md:py-3.5">
+        {aiDurum && !aiDurum.available && (
+          <div className="mx-auto mb-3 flex max-w-3xl items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+            <div className="min-w-0 flex-1">
+              <p className="font-bold">Asistan şu anda yanıt veremiyor</p>
+              <p className="mt-0.5 leading-4">{aiDurum.message}</p>
+            </div>
+          </div>
+        )}
         {quotaError && (
           <div className="mx-auto mb-3 flex max-w-3xl flex-col gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300 sm:flex-row sm:items-center">
             <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -572,21 +674,65 @@ export default function AIChat({
             aria-label="Yapay zeka asistanına mesaj"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Mesajınızı yazın..."
+            placeholder={aiDurum && !aiDurum.available ? 'Asistan şu anda kapalı' : 'Mesajınızı yazın...'}
             style={{ color: isDark ? '#ffffff' : '#000000', backgroundColor: isDark ? '#0f172a' : '#ffffff', fontWeight: 600 }}
             className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold !text-slate-950 placeholder:font-normal placeholder:text-slate-500 outline-none transition-colors focus:border-blue-500 focus:bg-white disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:!text-white dark:placeholder:text-slate-400 dark:focus:border-blue-500 md:text-sm"
-            disabled={isLoading || Boolean(quotaError)}
+            disabled={isLoading || Boolean(quotaError) || (aiDurum !== null && !aiDurum.available)}
           />
           <button
             type="submit"
             aria-label="Mesajı gönder"
-            disabled={!input.trim() || isLoading || Boolean(quotaError)}
+            disabled={!input.trim() || isLoading || Boolean(quotaError) || (aiDurum !== null && !aiDurum.available)}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Send className="h-4 w-4" />
           </button>
         </form>
       </div>
+      )}
+
+      {activeSource && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 p-0 backdrop-blur-sm md:items-center md:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Kaynak önizlemesi"
+          onClick={() => setActiveSource(null)}
+        >
+          <div
+            className="max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900 md:rounded-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="rounded-md bg-blue-600 px-1.5 py-0.5 text-[11px] font-bold text-white">{activeSource.tag}</span>
+                  <h3 className="truncate text-sm font-bold text-slate-900 dark:text-slate-100">{activeSource.filename}</h3>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Parça {activeSource.chunkIndex + 1} · {activeSource.charStart}–{activeSource.charEnd}. karakter
+                  {activeSource.similarity > 0 && ` · anlamsal benzerlik %${Math.round(activeSource.similarity * 100)}`}
+                  {activeSource.keywordScore > 0 && ` · kelime eşleşmesi %${Math.round(activeSource.keywordScore * 100)}`}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Kaynak önizlemesini kapat"
+                onClick={() => setActiveSource(null)}
+                className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed text-slate-700 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-300">
+              {activeSource.preview}
+            </p>
+            <p className="mt-3 text-[11px] text-slate-400 dark:text-slate-500">
+              Bu metin, cevabın dayandığı doküman parçasıdır. Tam belgeyi Veri Bağlantıları ekranından açabilirsiniz.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

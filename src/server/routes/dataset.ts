@@ -2,6 +2,7 @@ import { Router, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { AuthenticatedRequest, requireRoles } from '../index';
 import {
+  addAuditLog,
   deleteActiveDataset,
   deleteDataset,
   listUserDatasets,
@@ -10,11 +11,22 @@ import {
   setActiveDataset,
   StorageQuotaError
 } from '../../lib/db';
+import { consumeUsage, PlanQuotaError, recordAiProviderUsage, refundUsage } from '../../lib/saasDb';
+import { recordAiMetrics } from '../../lib/metrics';
+import { consumeAiRateLimit } from '../ai/quota';
+import { AiProviderError, getAiConfiguration } from '../ai/provider';
+import { suggestDatasetType, TypeSuggestionError } from '../intelligence/aiClassifier';
 import { getCombinedUserDataset } from '../datasets/combined';
 import { parseCsv } from '../ml/parser';
 import { buildDatasetSummary } from '../ml/pipeline';
 import logger from '../../lib/logger';
 import { csvCell, excelBufferToCsv, jsonToCsv } from '../datasets/normalize';
+import { analyzeDatasetIntelligence } from '../intelligence/engine';
+import {
+  saveDatasetIntelligence,
+  getDatasetIntelligence,
+  updateDatasetIntelligenceOverride
+} from '../../lib/datasetIntelligenceDb';
 import { readFile, unlink } from 'node:fs/promises';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -125,6 +137,14 @@ function uploadHandler(req: AuthenticatedRequest, res: Response, _next: NextFunc
         email,
         { sourceType }
       );
+
+      // Compute and persist Dataset Intelligence safely
+      try {
+        const intel = analyzeDatasetIntelligence(content, String(id), safeFilename);
+        await saveDatasetIntelligence(organizationId, intel);
+      } catch (intelErr) {
+        logger.warn('Dataset intelligence hesaplama başarısız oldu (yükleme devam etti):', { error: intelErr });
+      }
 
       logger.info('Dataset yüklendi.', { id, rowCount, columnCount });
       res.json({
@@ -261,6 +281,133 @@ async function analysisScopeHandler(req: AuthenticatedRequest, res: Response, ne
   }
 }
 
+async function getIntelligenceHandler(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const id = String(req.params.id);
+    const intelligence = await getDatasetIntelligence(req.organization!.organization_id, id);
+    res.json(intelligence);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Yapay zekâ ile tür önerisi.
+ *
+ * Yalnızca kural motoru bir tür bulamadığında (generic_tabular) ve kullanıcı
+ * açıkça istediğinde çalışır. Öneriyi **kaydetmez**: kullanıcı beğenirse
+ * mevcut "türü değiştir" akışıyla uygular. Böylece olasılıksal bir tahmin,
+ * deterministik sınıflandırmanın yerine sessizce geçmez.
+ */
+async function suggestIntelligenceTypeHandler(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const organizationId = req.organization!.organization_id;
+    const email = req.user!.email;
+    const id = String(req.params.id);
+
+    const intelligence = await getDatasetIntelligence(organizationId, id);
+    if (!intelligence) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Veri seti zekâ kaydı bulunamadı.' } });
+    }
+    if (intelligence.classification.primaryType !== 'generic_tabular') {
+      return res.status(409).json({
+        error: {
+          code: 'ALREADY_CLASSIFIED',
+          message: 'Bu veri seti kural motoru tarafından zaten tanındı; yapay zekâ önerisine gerek yok.'
+        }
+      });
+    }
+
+    const aiConfig = getAiConfiguration();
+    if (!aiConfig.configured) {
+      return res.status(503).json({ error: { code: 'AI_NOT_CONFIGURED', message: 'AI özelliği için servis anahtarı yapılandırılmadı.' } });
+    }
+    if (process.env.ALLOW_EXTERNAL_AI_DATA !== 'true') {
+      return res.status(403).json({ error: { code: 'AI_DATA_SHARING_DISABLED', message: 'Harici AI servisine veri gönderimi yönetici tarafından kapalıdır.' } });
+    }
+
+    const rate = consumeAiRateLimit(`${organizationId}:${email}`);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      return res.status(429).json({ error: { code: 'AI_RATE_LIMITED', message: 'Saatlik AI kullanım kotanıza ulaştınız.' } });
+    }
+    await consumeUsage(organizationId, 'ai_requests', 1, email);
+
+    let suggestion;
+    try {
+      suggestion = await suggestDatasetType(intelligence.profile);
+    } catch (error) {
+      await refundUsage(organizationId, 'ai_requests', 1, email)
+        .catch((refundError) => logger.warn('Başarısız tür önerisi kotası iade edilemedi.', { error: refundError }));
+      if (error instanceof TypeSuggestionError) {
+        return res.status(502).json({ error: { code: error.code, message: error.message } });
+      }
+      throw error;
+    }
+
+    recordAiMetrics(suggestion.provider, suggestion.usage);
+    await recordAiProviderUsage({
+      organizationId,
+      email,
+      requestKind: 'analysis_interpretation',
+      provider: suggestion.provider,
+      model: suggestion.model,
+      ...suggestion.usage,
+      requestId: String(req.headers['x-request-id'] || '') || undefined
+    }).catch((error) => logger.error('Tür önerisi kullanım kaydı yazılamadı.', { error }));
+
+    await addAuditLog(
+      organizationId,
+      'Dataset Type Suggested',
+      `Yapay zekâ tür önerisi: ${id} -> ${suggestion.type} (${suggestion.confidence})`,
+      req.ip,
+      email
+    ).catch((error) => logger.warn('Tür önerisi denetim kaydı yazılamadı.', { error }));
+
+    res.json({
+      datasetId: id,
+      suggestion: {
+        type: suggestion.type,
+        reason: suggestion.reason,
+        confidence: suggestion.confidence,
+        source: 'ai_suggested'
+      },
+      applied: false,
+      applyWith: `PATCH /api/dataset/${id}/intelligence`
+    });
+  } catch (err) {
+    if (err instanceof PlanQuotaError) {
+      return res.status(429).json({ error: { code: err.code, message: err.message } });
+    }
+    if (err instanceof AiProviderError) {
+      return res.status(err.status).json({ error: { code: err.code, message: err.message } });
+    }
+    next(err);
+  }
+}
+
+async function updateIntelligenceOverrideHandler(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  try {
+    const id = String(req.params.id);
+    const { datasetType } = req.body || {};
+    if (!datasetType || typeof datasetType !== 'string') {
+      return res.status(400).json({ error: { code: 'INVALID_TYPE', message: 'Geçerli bir datasetType seçilmelidir.' } });
+    }
+    const updated = await updateDatasetIntelligenceOverride(
+      req.organization!.organization_id,
+      id,
+      datasetType as any,
+      req.user!.email
+    );
+    if (!updated) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Dataset intelligence kaydı bulunamadı.' } });
+    }
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+}
+
 router.post('/upload', requireRoles('admin', 'analyst'), uploadHandler);
 router.post('/dataset/upload', requireRoles('admin', 'analyst'), uploadHandler);
 router.post('/datasets/upload', requireRoles('admin', 'analyst'), uploadHandler);
@@ -271,6 +418,13 @@ router.get('/datasets', listHandler);
 router.get('/dataset/summary', summaryHandler);
 router.get('/dataset/analysis-group', analysisGroupHandler);
 router.get('/datasets/analysis-group', analysisGroupHandler);
+
+router.get('/dataset/:id/intelligence', getIntelligenceHandler);
+router.get('/datasets/:id/intelligence', getIntelligenceHandler);
+router.post('/dataset/:id/intelligence/suggest-type', requireRoles('admin', 'analyst'), suggestIntelligenceTypeHandler);
+router.post('/datasets/:id/intelligence/suggest-type', requireRoles('admin', 'analyst'), suggestIntelligenceTypeHandler);
+router.patch('/dataset/:id/intelligence', requireRoles('admin', 'analyst'), updateIntelligenceOverrideHandler);
+router.patch('/datasets/:id/intelligence', requireRoles('admin', 'analyst'), updateIntelligenceOverrideHandler);
 
 router.patch('/dataset/:id/analysis-scope', requireRoles('admin', 'analyst'), analysisScopeHandler);
 router.patch('/datasets/:id/analysis-scope', requireRoles('admin', 'analyst'), analysisScopeHandler);

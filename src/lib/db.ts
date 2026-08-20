@@ -341,15 +341,49 @@ export async function getUserDatasets(scope: string, analysisOnly = false): Prom
   ));
 }
 
+/**
+ * Bir dosyayı inceleme kapsamına alır veya kapsam dışında bırakır.
+ *
+ * Kapsam dışında bırakılan dosya **ana dosya** ise, ana dosya işareti kapsam
+ * içinde kalan en güncel dosyaya devredilir. Aksi hâlde ekranda "Ana dosya"
+ * rozeti analize hiç girmeyen bir dosyanın üstünde kalıyor, analiz ise sessizce
+ * başka bir dosyayı çapa alıyordu; kullanıcı hangi dosyanın sonuçları
+ * belirlediğini yanlış biliyordu. Devredilecek başka dosya yoksa işaret
+ * korunur — kullanıcı dosyayı tekrar kapsama aldığında yine ana dosya olur.
+ */
 export async function setDatasetAnalysisScope(scope: string, id: number, enabled: boolean): Promise<boolean> {
   const organizationId = await resolveOrganizationScope(scope);
-  return database.tenantTransaction(organizationId, async (transaction) => (
-    await transaction.run(
+  return database.tenantTransaction(organizationId, async (transaction) => {
+    const changed = (await transaction.run(
       `UPDATE ${DATASET_TABLE} SET include_in_analysis = ?, updated_at = CURRENT_TIMESTAMP
        WHERE id = ? AND organization_id = ?`,
       [enabled ? 1 : 0, id, organizationId]
-    )
-  ).changes > 0);
+    )).changes > 0;
+    if (!changed || enabled) return changed;
+
+    const wasActive = await transaction.get<{ is_active: number }>(
+      `SELECT is_active FROM ${DATASET_TABLE} WHERE id = ? AND organization_id = ?`, [id, organizationId]
+    );
+    if (Number(wasActive?.is_active) !== 1) return true;
+
+    const successor = await transaction.get<{ id: number }>(
+      `SELECT id FROM ${DATASET_TABLE}
+       WHERE organization_id = ? AND include_in_analysis = 1 AND id <> ?
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+      [organizationId, id]
+    );
+    if (!successor) return true;
+
+    await transaction.run(
+      `UPDATE ${DATASET_TABLE} SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND organization_id = ?`,
+      [id, organizationId]
+    );
+    await transaction.run(
+      `UPDATE ${DATASET_TABLE} SET is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND organization_id = ?`,
+      [successor.id, organizationId]
+    );
+    return true;
+  });
 }
 
 export async function getUserDataset(scope: string, id: number): Promise<Dataset | null> {
@@ -376,15 +410,66 @@ export async function getLatestDataset(scope: string): Promise<Dataset | null> {
   ));
 }
 
+/**
+ * Ana dosyayı (analiz çapasını) değiştirir.
+ *
+ * Seçilen dosya aynı zamanda inceleme kapsamına alınır: bir dosyayı "ana dosya"
+ * yapıp analiz dışında tutmak anlamsız bir durumdu — seçim kabul ediliyor ama
+ * hiçbir etkisi olmuyordu.
+ */
 export async function setActiveDataset(scope: string, id: number): Promise<boolean> {
   const organizationId = await resolveOrganizationScope(scope);
   return database.tenantTransaction(organizationId, async (transaction) => {
     const existing = await transaction.get<{ id: number }>(`SELECT id FROM ${DATASET_TABLE} WHERE id = ? AND organization_id = ?`, [id, organizationId]);
     if (!existing) return false;
     await transaction.run(`UPDATE ${DATASET_TABLE} SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE organization_id = ?`, [organizationId]);
-    await transaction.run(`UPDATE ${DATASET_TABLE} SET is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND organization_id = ?`, [id, organizationId]);
+    await transaction.run(
+      `UPDATE ${DATASET_TABLE} SET is_active = 1, include_in_analysis = 1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND organization_id = ?`,
+      [id, organizationId]
+    );
     return true;
   });
+}
+
+/**
+ * Bir veri setine dayanan türev kayıtları siler.
+ *
+ * Ölçüldü: silme yalnızca `user_datasets_v2` satırını kaldırıyordu. Dosyanın
+ * her kolonundan alınan ilk beş gerçek değer (müşteri adları, tutarlar)
+ * `dataset_intelligence.profile` içinde, üretilen analiz çıktıları da
+ * `analysis_runs.result_json` içinde kalmaya devam ediyordu. Kullanıcıya
+ * "veri merkezinden kaldırıldı" denip verinin bir kısmının saklanması hem
+ * yanlış bilgi hem de kişisel veri saklama ilkeleriyle çelişiyordu.
+ */
+async function deleteDatasetDerivedRecords(
+  transaction: QueryExecutor,
+  organizationId: string,
+  datasetId: number
+): Promise<void> {
+  await transaction.run(
+    'DELETE FROM dataset_intelligence WHERE organization_id = ? AND dataset_id = ?',
+    [organizationId, String(datasetId)]
+  );
+
+  // `dataset_ids_json` bir JSON dizisi; dialektten bağımsız kalmak için
+  // ayrıştırma SQL'de değil burada yapılır. Kayıt sayısı organizasyon başına
+  // saklama sınırıyla (birkaç yüz) zaten sınırlı.
+  const runs = await transaction.all<{ id: string; dataset_ids_json: string }>(
+    'SELECT id, dataset_ids_json FROM analysis_runs WHERE organization_id = ?',
+    [organizationId]
+  );
+  for (const run of runs) {
+    let ids: unknown;
+    try {
+      ids = JSON.parse(run.dataset_ids_json);
+    } catch {
+      continue;
+    }
+    if (Array.isArray(ids) && ids.some((value) => Number(value) === datasetId)) {
+      await transaction.run('DELETE FROM analysis_runs WHERE id = ? AND organization_id = ?', [run.id, organizationId]);
+    }
+  }
 }
 
 export async function deleteDataset(scope: string, id: number): Promise<boolean> {
@@ -394,6 +479,7 @@ export async function deleteDataset(scope: string, id: number): Promise<boolean>
       `SELECT id, is_active FROM ${DATASET_TABLE} WHERE id = ? AND organization_id = ?`, [id, organizationId]
     );
     if (!existing) return false;
+    await deleteDatasetDerivedRecords(transaction, organizationId, id);
     const deleted = await transaction.run(`DELETE FROM ${DATASET_TABLE} WHERE id = ? AND organization_id = ?`, [id, organizationId]);
     if (existing.is_active === 1) {
       const latest = await transaction.get<{ id: number }>(
@@ -412,18 +498,40 @@ export async function deleteActiveDataset(scope: string): Promise<boolean> {
 
 export async function deleteAllDatasets(scope: string): Promise<number> {
   const organizationId = await resolveOrganizationScope(scope);
-  return database.tenantTransaction(organizationId, async (transaction) => (
-    await transaction.run(`DELETE FROM ${DATASET_TABLE} WHERE organization_id = ?`, [organizationId])
-  ).changes);
+  return database.tenantTransaction(organizationId, async (transaction) => {
+    const ids = await transaction.all<{ id: number }>(
+      `SELECT id FROM ${DATASET_TABLE} WHERE organization_id = ?`, [organizationId]
+    );
+    for (const row of ids) await deleteDatasetDerivedRecords(transaction, organizationId, row.id);
+    return (await transaction.run(`DELETE FROM ${DATASET_TABLE} WHERE organization_id = ?`, [organizationId])).changes;
+  });
 }
 
 export async function updateUser(email: string, name: string, passwordHash?: string): Promise<void> {
   await ready();
-  if (passwordHash) {
-    await database.run('UPDATE users SET name = ?, password_hash = ?, token_version = token_version + 1 WHERE email = ?', [name, passwordHash, email]);
-  } else {
+  if (!passwordHash) {
     await database.run('UPDATE users SET name = ? WHERE email = ?', [name, email]);
+    return;
   }
+  /**
+   * Şifre değişimi ile oturum iptali **tek işlemde** olur.
+   *
+   * Önceden şifre yazımı ve yenileme (refresh) token'larının iptali iki ayrı
+   * `await` idi. Aradaki anda süreç düşerse şifre değişmiş ama çalınmış bir
+   * yenileme token'ı hâlâ geçerli kalırdı: kullanıcı şifresini değiştirerek
+   * saldırganı attığını sanır, saldırgan ise yeni erişim token'ı üretmeye
+   * devam ederdi. İkisi ya birlikte olur ya hiç olmaz.
+   */
+  await database.transaction(async (transaction) => {
+    await transaction.run(
+      'UPDATE users SET name = ?, password_hash = ?, token_version = token_version + 1 WHERE email = ?',
+      [name, passwordHash, email]
+    );
+    await transaction.run(
+      'UPDATE auth_refresh_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE email = ? AND revoked_at IS NULL',
+      [email]
+    );
+  });
 }
 
 export async function markEmailVerified(email: string): Promise<void> {
@@ -431,12 +539,22 @@ export async function markEmailVerified(email: string): Promise<void> {
   await database.run('UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE email = ?', [new Date().toISOString(), email]);
 }
 
+/** Şifre yenileme (unutulan şifre) akışı: yazım ve oturum iptali tek işlemde. */
 export async function replacePassword(email: string, passwordHash: string): Promise<boolean> {
   await ready();
-  return (await database.run(
-    'UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE email = ?',
-    [passwordHash, email]
-  )).changes > 0;
+  return database.transaction(async (transaction) => {
+    const changed = (await transaction.run(
+      'UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE email = ?',
+      [passwordHash, email]
+    )).changes > 0;
+    if (changed) {
+      await transaction.run(
+        'UPDATE auth_refresh_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE email = ? AND revoked_at IS NULL',
+        [email]
+      );
+    }
+    return changed;
+  });
 }
 
 export async function revokeUserTokens(email: string): Promise<boolean> {
@@ -517,7 +635,8 @@ export async function deleteConnection(scope: string, id: number): Promise<boole
 export async function listDocuments(scope: string): Promise<any[]> {
   const organizationId = await resolveOrganizationScope(scope);
   return database.tenantTransaction(organizationId, (transaction) => transaction.all(
-    `SELECT id, organization_id, email, filename, chunks_count, status, created_at
+    `SELECT id, organization_id, email, filename, chunks_count, status,
+            embedding_model, indexed_at, index_error, created_at
      FROM user_documents WHERE organization_id = ? ORDER BY id DESC`, [organizationId]
   ));
 }

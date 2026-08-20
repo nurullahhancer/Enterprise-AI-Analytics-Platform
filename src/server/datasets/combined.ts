@@ -1,5 +1,5 @@
 import { Dataset, getUserDatasets } from '../../lib/db';
-import { normalizeLabel, parseCsv } from '../ml/parser';
+import { normalizeLabel, parseCsvShared } from '../ml/parser';
 
 const SOURCE_COLUMN = 'kaynak_dosya';
 const SOURCE_KEY = '__reai_source_file';
@@ -17,6 +17,13 @@ export class DatasetCompatibilityError extends Error {
 export interface CombinedDataset {
   id: null;
   datasetIds: number[];
+  /**
+   * Analiz grubunu çapalayan veri seti (normalde en son yüklenen / aktif olan).
+   * Şema uyumu ve **veri seti türü** bu dosyaya göre belirlenir. Gösterge
+   * paneli "Derin Alan Analitiği" için türü buradan okumalıdır; `datasetIds[0]`
+   * yükleme sırasına göre gelen en ESKİ dosyadır ve çapa olmayabilir.
+   */
+  anchorDatasetId: number;
   filename: string;
   filenames: string[];
   excluded_filenames: string[];
@@ -41,7 +48,7 @@ function escapeCsv(value: string): string {
 
 function prepareDataset(dataset: Dataset): PreparedDataset {
   const sourceLabelKey = normalizeLabel(SOURCE_COLUMN);
-  const parsed = parseCsv(dataset.file_content);
+  const parsed = parseCsvShared(dataset.file_content);
   const rawHeaders = parsed[0] ?? [];
   const keys: string[] = [];
   const labels = new Map<string, string>();
@@ -127,6 +134,7 @@ function combinePreparedDatasets(prepared: PreparedDataset[], referenceDatasetId
   return {
     id: null,
     datasetIds: datasets.map((dataset) => dataset.id),
+    anchorDatasetId: reference.dataset.id,
     filename: datasets.length === 1 ? datasets[0].filename : `${datasets.length}-dosya-birlesik.csv`,
     filenames,
     excluded_filenames: [],

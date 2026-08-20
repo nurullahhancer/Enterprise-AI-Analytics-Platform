@@ -19,7 +19,7 @@ import {
 import { useDropzone } from 'react-dropzone';
 import { apiFetch, authHeaders, getApiUrl } from '../lib/api';
 import { cn } from '../lib/utils';
-import { User } from '../types';
+import type { User, DatasetType, DatasetIntelligenceSummary } from '../types';
 
 interface DatasetMeta {
   id: number;
@@ -90,12 +90,33 @@ const parseConnectionUrl = (config: ConnectionMeta['config']) => {
   }
 };
 
+const TYPE_LABELS: Record<DatasetType, string> = {
+  financial: 'Finansal / Muhasebe Verisi',
+  sales: 'Satış ve E-Ticaret Verisi',
+  hr: 'İnsan Kaynakları / Personel Verisi',
+  inventory: 'Stok ve Depo Yönetimi',
+  operations: 'Operasyon ve Üretim Verisi',
+  customer_feedback: 'Müşteri Geri Bildirimleri & Yorumlar',
+  generic_tabular: 'Genel Tablosal Veri'
+};
+
+const CONFIDENCE_LABELS: Record<string, string> = {
+  high: 'Yüksek Güven',
+  medium: 'Orta Güven',
+  low: 'Düşük Güven'
+};
+
 export default function DataImport({ user, onNextView, onOpenEnterprise }: DataImportProps) {
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('files');
   const [datasets, setDatasets] = useState<DatasetMeta[]>([]);
   const [analysisGroup, setAnalysisGroup] = useState<AnalysisGroup | null>(null);
   const [connections, setConnections] = useState<ConnectionMeta[]>([]);
   const [documents, setDocuments] = useState<DocumentMeta[]>([]);
+  const [activeIntelligence, setActiveIntelligence] = useState<DatasetIntelligenceSummary | null>(null);
+  const [isSuggestingType, setIsSuggestingType] = useState(false);
+  const [typeSuggestion, setTypeSuggestion] = useState<{ type: DatasetType; reason: string; confidence: string } | null>(null);
+  const [isChangingTypeOpen, setIsChangingTypeOpen] = useState(false);
+  const [isUpdatingType, setIsUpdatingType] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -119,10 +140,28 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
       ]);
 
       if (!datasetResponse.ok) throw new Error('Veri kaynakları yüklenemedi.');
-      setDatasets(await datasetResponse.json());
+      const datasetList: DatasetMeta[] = await datasetResponse.json();
+      setDatasets(datasetList);
       setAnalysisGroup(analysisGroupResponse.ok ? await analysisGroupResponse.json() : null);
       setConnections(connectionResponse.ok ? await connectionResponse.json() : []);
       setDocuments(documentResponse.ok ? await documentResponse.json() : []);
+
+      const activeDs = datasetList.find((d) => Number(d.is_active) === 1) || datasetList[0];
+      if (activeDs) {
+        try {
+          const intelRes = await apiFetch(getApiUrl(`/api/dataset/${activeDs.id}/intelligence`), { headers });
+          if (intelRes.ok) {
+            const intelData = await intelRes.json();
+            setActiveIntelligence(intelData);
+          } else {
+            setActiveIntelligence(null);
+          }
+        } catch {
+          setActiveIntelligence(null);
+        }
+      } else {
+        setActiveIntelligence(null);
+      }
     } catch (error) {
       setNotice({
         type: 'error',
@@ -132,6 +171,56 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
       setIsLoading(false);
     }
   }, []);
+
+  /**
+   * Kural motoru türü belirleyemediğinde (genel tablo) kullanıcı isterse
+   * yapay zekâdan öneri ister. Öneri otomatik uygulanmaz: kullanıcı görüp
+   * onaylayınca mevcut "türü değiştir" akışıyla kaydedilir.
+   */
+  const handleSuggestType = async () => {
+    if (!activeIntelligence || !canWrite) return;
+    setIsSuggestingType(true);
+    setTypeSuggestion(null);
+    try {
+      const response = await apiFetch(getApiUrl(`/api/dataset/${activeIntelligence.datasetId}/intelligence/suggest-type`), {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' }
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error?.message || 'Tür önerisi alınamadı.');
+      }
+      setTypeSuggestion(data.suggestion);
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Tür önerisi alınamadı.' });
+    } finally {
+      setIsSuggestingType(false);
+    }
+  };
+
+  const handleUpdateDatasetType = async (newType: DatasetType) => {
+    if (!activeIntelligence || !canWrite) return;
+    setIsUpdatingType(true);
+    try {
+      const response = await apiFetch(getApiUrl(`/api/dataset/${activeIntelligence.datasetId}/intelligence`), {
+        method: 'PATCH',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ datasetType: newType })
+      });
+      if (response.ok) {
+        const updated = await response.json();
+        setActiveIntelligence(updated);
+        setIsChangingTypeOpen(false);
+        setNotice({ type: 'success', text: `Veri seti türü '${TYPE_LABELS[newType] || newType}' olarak güncellendi.` });
+      } else {
+        throw new Error('Veri seti türü güncellenemedi.');
+      }
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Veri seti türü güncellenemedi.' });
+    } finally {
+      setIsUpdatingType(false);
+    }
+  };
 
   useEffect(() => {
     void loadSourceData();
@@ -447,6 +536,162 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
               </div>
               {isLoading && <RefreshCw className="h-4 w-4 animate-spin text-slate-400" />}
             </div>
+
+            {activeIntelligence && (
+              <div className="mb-6 overflow-hidden rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 via-white to-sky-50/50 p-5 shadow-sm dark:border-indigo-900/50 dark:from-[#131b2e] dark:via-[#111827] dark:to-[#0f172a]">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between border-b border-indigo-100 pb-4 dark:border-indigo-900/40">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm dark:bg-indigo-500">
+                      <Sparkles className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">Veri Seti Zekası</span>
+                        <span className={cn(
+                          'rounded-full px-2 py-0.5 text-[10px] font-bold uppercase',
+                          activeIntelligence.classification.confidenceBand === 'high'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                            : activeIntelligence.classification.confidenceBand === 'medium'
+                              ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                              : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                        )}>
+                          {CONFIDENCE_LABELS[activeIntelligence.classification.confidenceBand] || 'Güven: Normal'}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                        {TYPE_LABELS[activeIntelligence.classification.primaryType] || activeIntelligence.classification.primaryType}
+                      </h3>
+                      {activeIntelligence.classification.primaryType === 'generic_tabular' && canWrite && (
+                        <button
+                          type="button"
+                          onClick={handleSuggestType}
+                          disabled={isSuggestingType}
+                          className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 underline decoration-dotted underline-offset-2 hover:text-indigo-700 disabled:opacity-50 dark:text-indigo-400"
+                        >
+                          {isSuggestingType ? 'Yapay zekâ inceliyor…' : 'Türü yapay zekâ ile tahmin ettir'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {canWrite && (
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setIsChangingTypeOpen(!isChangingTypeOpen)}
+                        disabled={isUpdatingType}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 shadow-sm transition hover:bg-indigo-50 dark:border-indigo-800 dark:bg-slate-800 dark:text-indigo-300 dark:hover:bg-slate-700"
+                      >
+                        {isUpdatingType ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <BrainCircuit className="h-3.5 w-3.5" />}
+                        Türü Değiştir
+                      </button>
+
+                      {isChangingTypeOpen && (
+                        <div className="absolute right-0 top-full z-20 mt-1.5 w-64 overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                          <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Kategori Seçin</p>
+                          {(Object.keys(TYPE_LABELS) as DatasetType[]).map((typeKey) => (
+                            <button
+                              key={typeKey}
+                              type="button"
+                              onClick={() => void handleUpdateDatasetType(typeKey)}
+                              className={cn(
+                                'flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-medium transition',
+                                activeIntelligence.classification.primaryType === typeKey
+                                  ? 'bg-indigo-50 font-bold text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300'
+                                  : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800'
+                              )}
+                            >
+                              <span>{TYPE_LABELS[typeKey]}</span>
+                              {activeIntelligence.classification.primaryType === typeKey && <CheckCircle2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+                  {typeSuggestion && (
+                    <div className="sm:col-span-3 rounded-lg border border-indigo-200 bg-indigo-50/60 p-3 dark:border-indigo-800/60 dark:bg-indigo-950/30">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                        Yapay zekâ önerisi ({typeSuggestion.confidence === 'medium' ? 'orta güven' : 'düşük güven'})
+                      </p>
+                      <p className="mt-1 text-slate-800 dark:text-slate-200">
+                        <strong>{TYPE_LABELS[typeSuggestion.type] || typeSuggestion.type}</strong> — {typeSuggestion.reason}
+                      </p>
+                      <div className="mt-2 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateDatasetType(typeSuggestion.type)}
+                          disabled={isUpdatingType}
+                          className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                        >
+                          Bu türü uygula
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTypeSuggestion(null)}
+                          className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                        >
+                          Yok say
+                        </button>
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400">Öneri, siz uygulamadıkça kaydedilmez.</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <span className="font-semibold text-slate-500 dark:text-slate-400">Tespit Nedenleri:</span>
+                    <p className="mt-1 text-slate-800 dark:text-slate-200 leading-relaxed">
+                      {activeIntelligence.classification.matchedSignals.length > 0
+                        ? activeIntelligence.classification.matchedSignals.join(' · ')
+                        : 'Genel tablo ve kolon dağılımı analizi uygulandı.'}
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-slate-500 dark:text-slate-400">Veri Kalite Skoru:</span>
+                      <span className={cn(
+                        'font-bold',
+                        activeIntelligence.quality.score >= 80 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                      )}>
+                        {activeIntelligence.quality.score}/100
+                      </span>
+                    </div>
+                    {activeIntelligence.quality.issues.length > 0 ? (
+                      <ul className="mt-1 space-y-1 text-slate-600 dark:text-slate-300">
+                        {activeIntelligence.quality.issues.slice(0, 2).map((iss, idx) => (
+                          <li key={idx} className="flex items-start gap-1.5 text-[11px]">
+                            <AlertCircle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
+                            <span>{iss.message}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                        <CheckCircle2 className="h-3 w-3" /> Veri temiz ve eksiksiz.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="sm:col-span-2 lg:col-span-1">
+                    <span className="font-semibold text-slate-500 dark:text-slate-400">Önerilen Analizler:</span>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {(activeIntelligence.recommendedAnalyses || []).map((analysisName, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded-md bg-white/80 px-2 py-0.5 text-[10px] font-medium text-slate-700 border border-slate-200 shadow-2xs dark:bg-slate-800/80 dark:border-slate-700 dark:text-slate-200"
+                        >
+                          {analysisName}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="overflow-hidden border border-slate-200 bg-white dark:border-white/10 dark:bg-white/[0.035]">
               {isLoading ? (

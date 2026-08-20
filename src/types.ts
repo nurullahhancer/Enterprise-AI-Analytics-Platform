@@ -1,4 +1,4 @@
-export type ViewState = 'dashboard' | 'decisions' | 'import' | 'chat' | 'settings' | 'enterprise' | 'team' | 'billing';
+export type ViewState = 'dashboard' | 'decisions' | 'import' | 'accounting' | 'chat' | 'settings' | 'enterprise' | 'team' | 'billing';
 
 export interface OrganizationMembership {
   organization_id: string;
@@ -18,11 +18,25 @@ export interface User {
   role: 'admin' | 'analyst' | 'viewer';
 }
 
+/** RAG yanıtlarında cevabın dayandığı doküman parçası. */
+export interface ChatSource {
+  tag: string;
+  documentId: number;
+  filename: string;
+  chunkIndex: number;
+  charStart: number;
+  charEnd: number;
+  similarity: number;
+  keywordScore: number;
+  preview: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   timestamp: Date;
+  sources?: ChatSource[];
 }
 
 export interface Dataset {
@@ -31,3 +45,116 @@ export interface Dataset {
   rows: number;
   uploadedAt: Date;
 }
+
+// ─── BI Engine & Intelligence Types ──────────────────────────────────────────
+
+export type RiskSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
+
+export type SignalCategory = 
+  | 'INVENTORY'
+  | 'PROFITABILITY'
+  | 'MARKETING_ROAS'
+  | 'RETURNS_QUALITY'
+  | 'CASH_FLOW'
+  | 'CUSTOMER_CHURN'
+  | 'CUSTOMER_FEEDBACK';
+
+export interface BusinessRiskSignal {
+  id: string;
+  category: SignalCategory;
+  severity: RiskSeverity;
+  title: string;
+  conditionTriggered: string;
+  currentValue: number;
+  thresholdValue: number;
+  unit: string;
+  affectedItem?: string;
+  evidence: string;
+  actionRequired: string;
+}
+
+export interface BusinessOpportunitySignal {
+  id: string;
+  category: SignalCategory;
+  title: string;
+  evidence: string;
+  estimatedImpact: string;
+  suggestedAction: string;
+}
+
+export interface BIEngineEvaluationResult {
+  riskSignals: BusinessRiskSignal[];
+  opportunitySignals: BusinessOpportunitySignal[];
+  /** 'UNKNOWN': değerlendirilebilen kural yok; sağlık iddiası yapılamaz. */
+  overallHealthStatus: 'EXCELLENT' | 'STABLE' | 'AT_RISK' | 'CRITICAL' | 'UNKNOWN';
+  evaluatedRules: number;
+  missingInputs: string[];
+  summaryCounts: {
+    criticalCount: number;
+    warningCount: number;
+    opportunityCount: number;
+  };
+}
+
+export type DatasetType = 
+  | 'financial'
+  | 'sales'
+  | 'hr'
+  | 'inventory'
+  | 'operations'
+  | 'customer_feedback'
+  | 'generic_tabular';
+
+export interface QualityIssue {
+  column?: string;
+  message: string;
+  severity: 'high' | 'medium' | 'low';
+  recommendation: string;
+}
+
+export interface QualityResult {
+  score: number;
+  issues: QualityIssue[];
+  blocksAnalysis: boolean;
+}
+
+export interface DatasetIntelligenceSummary {
+  datasetId: string;
+  profileVersion: number;
+  classification: {
+    primaryType: DatasetType;
+    secondaryTypes: DatasetType[];
+    scores: Record<string, number>;
+    confidenceBand: 'high' | 'medium' | 'low';
+    matchedSignals: string[];
+    source: 'auto' | 'user_override';
+  };
+  quality: QualityResult;
+  recommendedAnalyses: string[];
+  computedAt: string;
+}
+
+/**
+ * Alan analizi tipleri **sunucudaki tanımdan** yeniden dışa aktarılır.
+ *
+ * Neden: bu dosyada elle kopyalanmış bir sürüm vardı ve sunucu tarafı
+ * "hesaplanamayan metrik null döner" sözleşmesine geçtiğinde güncellenmedi.
+ * Tip `totalCost: number` dediği için derleyici `financial.totalCost
+ * .toLocaleString()` çağrısını sorunsuz kabul etti; çalışma anında ise maliyet
+ * kolonu olmayan her dosyada "Derin Alan Analitiği" sekmesi çöktü.
+ *
+ * `import type` derlemede tamamen silinir; istemci paketine sunucu kodu girmez.
+ */
+export type { ForecastTarget } from './server/ml/pipeline';
+
+export type {
+  FinancialSpecializedAnalysis,
+  SalesSpecializedAnalysis,
+  HrSpecializedAnalysis,
+  InventorySpecializedAnalysis,
+  OperationsSpecializedAnalysis,
+  FeedbackSpecializedAnalysis,
+  RootCauseDriver,
+  RootCauseAnalysisResult,
+  SpecializedAnalysisResult
+} from './server/intelligence/types';

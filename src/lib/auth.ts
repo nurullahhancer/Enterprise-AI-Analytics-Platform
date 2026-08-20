@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import { isTestRuntime } from './testRuntime';
 
 const JWT_ISSUER = process.env.JWT_ISSUER || 'reai-platform';
 const JWT_AUDIENCE = process.env.JWT_AUDIENCE || 'reai-web';
@@ -15,7 +16,7 @@ export class AuthConfigurationError extends Error {
 function getJwtSecret(): string | null {
   const configured = process.env.JWT_SECRET?.trim();
   if (configured && configured.length >= 32) return configured;
-  if (process.env.NODE_ENV === 'test') return TEST_JWT_SECRET;
+  if (isTestRuntime()) return TEST_JWT_SECRET;
   return null;
 }
 

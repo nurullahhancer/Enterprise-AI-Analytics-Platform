@@ -68,12 +68,25 @@ function pricePerMillion(name: string): number {
   return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1_000 ? parsed : 0;
 }
 
-function usageFor(prompt: string, text: string, input: unknown, output: unknown): AiResponse['usage'] {
+const MODEL_PRICING: Record<string, { input: number; output: number }> = {
+  'gemini-2.5-flash': { input: 0.075, output: 0.30 },
+  'gemini-1.5-flash': { input: 0.075, output: 0.30 },
+  'gemini-1.5-pro': { input: 1.25, output: 5.00 },
+  'meta/llama-3.3-70b-instruct': { input: 0.70, output: 0.80 },
+  'meta/llama-3.1-70b-instruct': { input: 0.70, output: 0.80 },
+  'nvidia/llama-3.1-nemotron-70b-instruct': { input: 0.70, output: 0.80 }
+};
+
+function usageFor(prompt: string, text: string, input: unknown, output: unknown, model?: string): AiResponse['usage'] {
   const inputTokens = tokenCount(input, prompt);
   const outputTokens = tokenCount(output, text);
+
+  const pricing = model && MODEL_PRICING[model] ? MODEL_PRICING[model] : null;
+  const inputRate = pricing ? pricing.input : pricePerMillion('AI_INPUT_COST_PER_MILLION_USD');
+  const outputRate = pricing ? pricing.output : pricePerMillion('AI_OUTPUT_COST_PER_MILLION_USD');
+
   const costMicroUsd = Math.round(
-    inputTokens.value * pricePerMillion('AI_INPUT_COST_PER_MILLION_USD')
-    + outputTokens.value * pricePerMillion('AI_OUTPUT_COST_PER_MILLION_USD')
+    inputTokens.value * inputRate + outputTokens.value * outputRate
   );
   return {
     inputTokens: inputTokens.value,
@@ -156,7 +169,7 @@ async function generateGeminiResponse(prompt: string, model: string): Promise<Ai
     model,
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     config: {
-      maxOutputTokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 1_024, 128, 8_192),
+      maxOutputTokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 8_192, 128, 8_192),
       temperature: 0.2
     }
   });
@@ -168,12 +181,12 @@ async function generateGeminiResponse(prompt: string, model: string): Promise<Ai
     text: response.text,
     provider: 'gemini',
     model,
-    usage: usageFor(prompt, response.text, metadata?.promptTokenCount, metadata?.candidatesTokenCount)
+    usage: usageFor(prompt, response.text, metadata?.promptTokenCount, metadata?.candidatesTokenCount, model)
   };
 }
 
 async function generateNvidiaResponse(prompt: string, model: string): Promise<AiResponse> {
-  const timeoutMs = boundedInteger(process.env.AI_REQUEST_TIMEOUT_MS, 30_000, 5_000, 300_000);
+  const timeoutMs = boundedInteger(process.env.AI_REQUEST_TIMEOUT_MS, 60_000, 5_000, 300_000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -190,7 +203,7 @@ async function generateNvidiaResponse(prompt: string, model: string): Promise<Ai
         messages: [{ role: 'user', content: prompt }],
         temperature: 0.2,
         top_p: 0.9,
-        max_tokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 1_024, 128, 16_384),
+        max_tokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 8_192, 128, 16_384),
         stream: false,
         chat_template_kwargs: { thinking: false }
       }),
@@ -228,7 +241,7 @@ async function generateNvidiaResponse(prompt: string, model: string): Promise<Ai
       text,
       provider: 'nvidia',
       model,
-      usage: usageFor(prompt, text, body.usage?.prompt_tokens, body.usage?.completion_tokens)
+      usage: usageFor(prompt, text, body.usage?.prompt_tokens, body.usage?.completion_tokens, model)
     };
   } catch (error) {
     if (error instanceof AiProviderError) throw error;
@@ -259,20 +272,33 @@ async function generateGeminiResponseStream(prompt: string, model: string, onChu
     model,
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     config: {
-      maxOutputTokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 1_024, 128, 8_192),
+      maxOutputTokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 8_192, 128, 8_192),
       temperature: 0.2
     }
   });
   let text = '';
+  let lastUsage: { promptTokenCount?: number; candidatesTokenCount?: number } | undefined = undefined;
+
   for await (const chunk of responseStream) {
     const chunkText = chunk.text || '';
     text += chunkText;
-    onChunk(chunkText);
+    if (chunkText) {
+      onChunk(chunkText);
+    }
+    const metadata = (chunk as unknown as { usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number } }).usageMetadata;
+    if (metadata) {
+      lastUsage = metadata;
+    }
   }
   if (!text) {
     throw new AiProviderError(502, 'AI_EMPTY_RESPONSE', 'AI servisinden boş yanıt alındı.');
   }
-  return { text, provider: 'gemini', model, usage: usageFor(prompt, text, undefined, undefined) };
+  return {
+    text,
+    provider: 'gemini',
+    model,
+    usage: usageFor(prompt, text, lastUsage?.promptTokenCount, lastUsage?.candidatesTokenCount, model)
+  };
 }
 
 async function generateNvidiaResponseStream(prompt: string, model: string, onChunk: (text: string) => void): Promise<AiResponse> {
@@ -295,6 +321,7 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
         top_p: 0.9,
         max_tokens: boundedInteger(process.env.AI_MAX_OUTPUT_TOKENS, 1_024, 128, 16_384),
         stream: true,
+        stream_options: { include_usage: true },
         chat_template_kwargs: { thinking: false }
       }),
       signal: controller.signal
@@ -319,6 +346,11 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
     }
 
     let text = '';
+    let nvidiaUsage: { prompt_tokens?: number; completion_tokens?: number } | undefined = undefined;
+    const handleUsage = (usage: { prompt_tokens?: number; completion_tokens?: number }) => {
+      if (usage) nvidiaUsage = usage;
+    };
+
     const reader = response.body.getReader ? response.body.getReader() : null;
     const decoder = new TextDecoder();
     let buffer = '';
@@ -331,7 +363,7 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
         buffer = parseSseBuffer(buffer, (content) => {
           text += content;
           onChunk(content);
-        });
+        }, handleUsage);
       }
     } else {
       for await (const chunk of response.body as any) {
@@ -339,7 +371,7 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
         buffer = parseSseBuffer(buffer, (content) => {
           text += content;
           onChunk(content);
-        });
+        }, handleUsage);
       }
     }
 
@@ -347,12 +379,17 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
     parseSseBuffer(buffer, (content) => {
       text += content;
       onChunk(content);
-    });
+    }, handleUsage);
 
     if (!text.trim()) {
       throw new AiProviderError(502, 'AI_EMPTY_RESPONSE', 'AI servisinden boş yanıt alındı.');
     }
-    return { text, provider: 'nvidia', model, usage: usageFor(prompt, text, undefined, undefined) };
+    return {
+      text,
+      provider: 'nvidia',
+      model,
+      usage: usageFor(prompt, text, nvidiaUsage?.prompt_tokens, nvidiaUsage?.completion_tokens, model)
+    };
   } catch (error) {
     if (error instanceof AiProviderError) throw error;
     if (error instanceof Error && error.name === 'AbortError') {
@@ -364,7 +401,11 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
   }
 }
 
-function parseSseBuffer(buffer: string, onContent: (content: string) => void): string {
+function parseSseBuffer(
+  buffer: string,
+  onContent: (content: string) => void,
+  onUsage?: (usage: { prompt_tokens?: number; completion_tokens?: number }) => void
+): string {
   const lines = buffer.split('\n');
   const lastLine = lines.pop() || '';
 
@@ -379,6 +420,9 @@ function parseSseBuffer(buffer: string, onContent: (content: string) => void): s
         const content = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content;
         if (typeof content === 'string') {
           onContent(content);
+        }
+        if (parsed.usage && onUsage) {
+          onUsage(parsed.usage);
         }
       } catch (e) {
         // Ignore JSON parse errors for partial lines

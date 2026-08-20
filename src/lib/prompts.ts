@@ -8,6 +8,8 @@ Temel Yönergeler ve Öncelik Kuralları:
 4. METİN VERİLERİ: Müşteri yorumları/destek talepleri için ham metni listelemek yerine NLP katmanının sunduğu özet ve problem kümelerini kullan.
 5. FORMATLAMA: Para değerlerini Türkçe para birimi formatında (örneğin ₺145.000,00) göster.
 6. KULLANICI DOSTU YANITLAR: Ham JSON veya hesaplama kod bloğu paylaşma. Net yönetici özetleri, risk açıklamaları ve doğrudan aksiyon adımları sun.
+7. SORU FORMATI: Kullanıcıya karşı soru sorma, kendi kendine soru-cevap formatı kurma. Bilgi eksikse soru sormak yerine hangi verinin eksik olduğunu açıkça belirt ve mevcut veriyle yanıt ver.
+8. HESAPLANMAYAN METRİK: Sunucudan gelen kanıtta bir metrik null ise o metrik hesaplanamamıştır; değerini tahmin etme, sıfır varsayma veya başka bir sayıdan türetme. Bu durumda kanıttaki "warnings" alanındaki gerekçeyi kullanıcıya sade bir dille aktar (ör. maliyet verisi olmadığı için kâr marjı hesaplanamadı) ve hangi kolonun eksik olduğunu söyle.
 `;
 
 export function sanitizeQuery(query: string): string {
@@ -18,48 +20,18 @@ export function sanitizeQuery(query: string): string {
 }
 
 export function cleanAssistantAnswer(answer: string, allowDialogueFormat = false): string {
+  if (!answer) return '';
   let cleaned = answer
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<\/?think>/gi, '')
+    .replace(/^```markdown\s*/i, '')
+    .replace(/\s*```$/i, '')
     .trim();
 
-  if (!cleaned || allowDialogueFormat) return cleaned;
-
-  const result: string[] = [];
-  let waitingForAnswer = false;
-
-  for (const line of cleaned.split(/\r?\n/)) {
-    const plain = line.trim().replace(/^[#>*\-\s]+/, '').replace(/\*\*/g, '');
-    const isQuestionSpeaker = /^(?:soru|kullanıcı|user)\s*:/i.test(plain);
-    const isAnswerSpeaker = /^(?:cevap|yanıt|asistan|assistant)\s*:/i.test(plain);
-
-    if (isQuestionSpeaker) {
-      if (result.some((item) => item.trim())) break;
-      waitingForAnswer = true;
-      continue;
-    }
-
-    if (isAnswerSpeaker) {
-      if (result.some((item) => item.trim())) break;
-      const directAnswer = plain.replace(/^(?:cevap|yanıt|asistan|assistant)\s*:\s*/i, '');
-      if (directAnswer) result.push(directAnswer);
-      waitingForAnswer = false;
-      continue;
-    }
-
-    if (waitingForAnswer) continue;
-    result.push(line);
+  // If dialogue format is explicitly not allowed and output contains explicit self-generated Soru/Cevap prefixes, clean them
+  if (!allowDialogueFormat && /^Soru:\s*.*\nCevap:\s*/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^Soru:\s*.*\nCevap:\s*/i, '').trim();
   }
 
-  cleaned = result.join('\n').trim();
-  cleaned = cleaned
-    .split(/\r?\n/)
-    .map((line) => {
-      const sentences = line.match(/[^.!?]+[.!?]?/g) || [];
-      return sentences.filter((sentence) => !sentence.trim().endsWith('?')).join('').trim();
-    })
-    .filter(Boolean)
-    .join('\n')
-    .trim();
   return cleaned;
 }
