@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { database, QueryExecutor } from './database';
+import { isAfter, DatabaseTimestamp } from './dbTime';
 import {
   databaseReady,
   DatasetTransactionInput,
@@ -16,14 +17,23 @@ export interface ScheduledConnection {
   config: string;
   schedule_enabled: number;
   schedule_interval_minutes: number;
-  next_sync_at: string | null;
-  last_synced_at: string | null;
+  /**
+   * Zaman damgaları `DatabaseTimestamp` olarak tiplenir, `string` olarak DEĞİL.
+   *
+   * Bu kolonlar PostgreSQL'de `timestamptz`tir ve sürücü onları `Date` nesnesi
+   * olarak döndürür; SQLite ise metin verir. Tipi `string` yazmak, derleyiciye
+   * yalan söylemek ve `expires_at > nowIso` gibi sessizce hep `false` veren
+   * karşılaştırmaların önünü açmak demekti. Karşılaştırma için
+   * `src/lib/dbTime.ts` içindeki `isAfter` / `databaseTimestampMs` kullanılır.
+   */
+  next_sync_at: DatabaseTimestamp;
+  last_synced_at: DatabaseTimestamp;
   last_sync_status: string | null;
   last_sync_error: string | null;
   sync_lease_id: string | null;
-  sync_lease_expires_at: string | null;
-  created_at: string;
-  updated_at: string;
+  sync_lease_expires_at: DatabaseTimestamp;
+  created_at: NonNullable<DatabaseTimestamp>;
+  updated_at: NonNullable<DatabaseTimestamp>;
 }
 
 export interface ConnectorSyncRun {
@@ -78,7 +88,6 @@ export async function acquireConnectorSyncLease(scope: string, connectionId: num
   await databaseReady;
   const organizationId = await resolveOrganizationScope(scope);
   const now = new Date();
-  const nowIso = now.toISOString();
   const leaseId = crypto.randomUUID();
   const expiresAt = new Date(now.getTime() + connectorLeaseMs()).toISOString();
   return database.tenantTransaction(organizationId, async (transaction) => {
@@ -87,7 +96,10 @@ export async function acquireConnectorSyncLease(scope: string, connectionId: num
       [connectionId, organizationId]
     );
     if (!existing) return { status: 'not_found' };
-    if (existing.sync_lease_id && existing.sync_lease_expires_at && existing.sync_lease_expires_at > nowIso) {
+    // Zaman damgası METİN olarak karşılaştırılmaz: PostgreSQL bu kolonu `Date`
+    // nesnesi döndürür ve `Date > string` her zaman `false` verir — kilit hiç
+    // kilitlemez, aynı konnektör iki kez senkronlanırdı. Bkz. `src/lib/dbTime.ts`.
+    if (existing.sync_lease_id && isAfter(existing.sync_lease_expires_at, now.getTime())) {
       return { status: 'busy' };
     }
     await transaction.run(

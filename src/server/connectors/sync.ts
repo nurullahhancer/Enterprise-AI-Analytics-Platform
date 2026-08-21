@@ -202,7 +202,8 @@ export async function synchronizeConnector(options: {
         normalized = {
           csv: transformed.csv,
           rowCount: transformed.rowCount,
-          columnCount: transformed.columnCount
+          columnCount: transformed.columnCount,
+          warnings: normalized.warnings
         };
         accountingProfileKey = transformed.profileKey;
         accountingWarnings = transformed.warnings;

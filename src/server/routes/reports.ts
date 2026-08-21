@@ -98,11 +98,14 @@ router.get('/download', async (req: AuthenticatedRequest, res: Response, next: N
       return sendFile(res, buildExportPayload(`Dashboard Raporu - ${dataset.filename}`, [
         { metric: 'Dosya Sayisi', value: dataset.dataset_count },
         { metric: 'Dosyalar', value: dataset.filenames.join(', ') },
-        { metric: 'Toplam Deger', value: summary.totalRevenue },
-        { metric: 'Toplam Maliyet', value: summary.totalCost },
+        // Karışık para birimi çevrilemiyorsa toplam üretilmez; raporda da
+        // uydurma bir sayı yerine sebebi yazar.
+        { metric: 'Toplam Deger', value: summary.totalRevenue ?? 'Hesaplanamadi (karisik para birimi)' },
+        { metric: 'Toplam Maliyet', value: summary.totalCost ?? 'Hesaplanamadi (karisik para birimi)' },
+        { metric: 'Para Birimleri', value: summary.currencies.length > 0 ? summary.currencies.join(', ') : 'Belirtilmemis' },
         { metric: 'Müşteri Kayıp Oranı', value: summary.churnRate !== null ? `${summary.churnRate.toFixed(1)}%` : 'Hesaplanamadı / Veri yok' },
         { metric: 'İade Oranı', value: summary.returnRate !== null ? `${summary.returnRate.toFixed(1)}%` : 'Hesaplanamadı / Veri yok' },
-        { metric: 'Brut Kar Orani', value: `${summary.grossMargin.toFixed(1)}%` },
+        { metric: 'Brut Kar Orani', value: summary.grossMargin !== null ? `${summary.grossMargin.toFixed(1)}%` : 'Hesaplanamadi' },
         { metric: 'Satir Sayisi', value: summary.rowCount },
         { metric: 'Kolon Sayisi', value: summary.columnCount }
       ]));

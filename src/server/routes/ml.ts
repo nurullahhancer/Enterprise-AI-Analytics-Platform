@@ -1,6 +1,6 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest, requireRoles } from '../index';
-import { CombinedDataset, getCombinedUserDataset } from '../datasets/combined';
+import { analysisScopeError, CombinedDataset, getCombinedUserDataset } from '../datasets/combined';
 import { buildFullValidatedAnalysis, buildMlForecast, buildMlInsights, listForecastTargets } from '../ml/pipeline';
 import { parseCsv } from '../ml/parser';
 import { enqueueJob, getJobStatus, MlQueueLimitError } from '../ml/jobQueue';
@@ -183,7 +183,7 @@ router.get('/forecast', async (req: AuthenticatedRequest, res: Response, next: N
   try {
     const organizationId = req.organization!.organization_id;
     const dataset = await getCombinedUserDataset(organizationId);
-    if (!dataset) return res.status(404).json({ error: { code: 'NO_DATASET', message: 'Önce veri yükleyin.' } });
+    if (!dataset) return res.status(404).json({ error: await analysisScopeError(organizationId) });
     await consumeUsage(organizationId, 'ml_runs', 1, req.user!.email);
     res.json(buildMlForecast(dataset.file_content, dataset.filename));
   } catch (err) {
@@ -196,7 +196,7 @@ router.get('/insights', async (req: AuthenticatedRequest, res: Response, next: N
   try {
     const organizationId = req.organization!.organization_id;
     const dataset = await getCombinedUserDataset(organizationId);
-    if (!dataset) return res.status(404).json({ error: { code: 'NO_DATASET', message: 'Önce veri yükleyin.' } });
+    if (!dataset) return res.status(404).json({ error: await analysisScopeError(organizationId) });
     await consumeUsage(organizationId, 'ml_runs', 1, req.user!.email);
     res.json(buildMlInsights(dataset.file_content, dataset.filename));
   } catch (err) {
@@ -210,7 +210,7 @@ router.post('/analyze', async (req: AuthenticatedRequest, res: Response, next: N
     const organizationId = req.organization!.organization_id;
     const jobOwner = `${organizationId}:${req.user!.email}`;
     const dataset = await getCombinedUserDataset(organizationId);
-    if (!dataset) return res.status(404).json({ error: { code: 'NO_DATASET', message: 'Önce veri yükleyin.' } });
+    if (!dataset) return res.status(404).json({ error: await analysisScopeError(organizationId) });
     const { targetColumn, periods } = analysisParameters(req.body);
     const headers = parseCsv(dataset.file_content)[0] ?? [];
     if (targetColumn && !headers.includes(targetColumn)) {
@@ -447,7 +447,7 @@ router.post('/analyses/:id/interpret', async (req: AuthenticatedRequest, res: Re
     const upperValues = forecastPoints
       .map((point: Record<string, any>) => Number(point?.upper ?? point?.upperBound ?? point?.upper_bound))
       .filter((value: number) => Number.isFinite(value));
-    const targetKey = run.targetColumn
+    const targetKey = (run.targetColumn ?? '')
       .toLocaleLowerCase('tr-TR')
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')

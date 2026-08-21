@@ -14,11 +14,12 @@
  */
 
 import { columnToNumbers, columnToDates, normalizeLabel, parseCsvShared } from '../../ml/parser';
-import type { HrSpecializedAnalysis } from '../types';
+import type { HrSpecializedAnalysis, SemanticColumnMapping } from '../types';
+import { semanticColumnIndex, semanticColumnIndexOrFallback } from '../semanticMapper';
 
 const DEPARTMENT_PATTERN = /departman|department|birim|bolum|unvan|pozisyon|gorev/;
-const SALARY_PATTERN = /maas|salary|ucret|brut|net ucret|prim/;
-const TENURE_PATTERN = /kidem|tenure|ise giris|giris tarihi|baslangic|hire date|years at/;
+const SALARY_PATTERN = /maas|salary|ucret|brut|net ucret|prim|monthlyincome|monthly income|annual income|compensation/;
+const TENURE_PATTERN = /kidem|tenure|ise giris|giris tarihi|baslangic|hire date|yearsat|years at/;
 const ABSENCE_PATTERN = /devamsizlik|rapor|izin gunu|absent|absence/;
 
 function columnValues(body: string[][], index: number): string[] {
@@ -68,7 +69,7 @@ function resolveTenureYears(date: Date | null, numeric: number | null, reference
   return numeric >= 0 && numeric < 60 ? numeric : null;
 }
 
-export function analyzeHrDataset(fileContent: string): HrSpecializedAnalysis {
+export function analyzeHrDataset(fileContent: string, semanticMapping?: SemanticColumnMapping): HrSpecializedAnalysis {
   const rows = parseCsvShared(fileContent);
   if (rows.length < 2) {
     return {
@@ -89,9 +90,14 @@ export function analyzeHrDataset(fileContent: string): HrSpecializedAnalysis {
   const body = rows.slice(1);
   const referenceYear = new Date().getFullYear();
 
-  const deptIdx = findIndex(headers, DEPARTMENT_PATTERN);
-  const salaryIdx = findIndex(headers, SALARY_PATTERN);
-  const tenureIdx = findIndex(headers, TENURE_PATTERN);
+  const mappedIndex = (field: string, fallback: number): number => {
+    return semanticColumnIndexOrFallback(semanticMapping, field, rawHeaders, fallback);
+  };
+  const deptIdx = mappedIndex('department', findIndex(headers, DEPARTMENT_PATTERN));
+  const salaryIdx = mappedIndex('salary', findIndex(headers, SALARY_PATTERN));
+  const mappedTenure = semanticColumnIndex(semanticMapping, 'tenure', rawHeaders);
+  const mappedHireDate = semanticColumnIndex(semanticMapping, 'hire_date', rawHeaders);
+  const tenureIdx = mappedTenure !== -1 ? mappedTenure : mappedHireDate !== -1 ? mappedHireDate : findIndex(headers, TENURE_PATTERN);
   const absenceIdx = findIndex(headers, ABSENCE_PATTERN);
 
   const warnings: string[] = [];

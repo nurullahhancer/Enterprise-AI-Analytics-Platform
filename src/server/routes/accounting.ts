@@ -20,6 +20,7 @@ import { applyMapping, autoDetectMapping, FieldMap } from '../accounting/mapping
 import { getProfile, listProfiles, suggestProfiles } from '../accounting/profiles';
 import { directionWarnings } from '../accounting/connectorBinding';
 import { parseCsv } from '../ml/parser';
+import { refreshDatasetIntelligence } from '../intelligence/persist';
 
 const router = Router();
 
@@ -240,6 +241,10 @@ router.post('/import', requireRoles('admin', 'analyst'), async (req: Authenticat
       }
       throw error;
     }
+
+    // Kanonik muhasebe CSV'si de bir veri setidir; türü tanınmazsa "Derin Alan
+    // Analitiği" bu veriyi genel tablo sanıp özel analizleri atlıyordu.
+    await refreshDatasetIntelligence(organizationId, datasetId, filename, csv);
 
     await addAuditLog(
       organizationId,

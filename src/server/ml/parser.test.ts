@@ -90,6 +90,19 @@ describe('toNumber — hizli yol yavas yolla ayni sonucu verir', () => {
   });
 });
 
+describe('normalizeLabel — ERP/API header forms', () => {
+  it.each([
+    ['InvoiceNumber', 'invoice number'],
+    ['TotalTax', 'total tax'],
+    ['GLAccount', 'gl account'],
+    ['VATAmount', 'vat amount'],
+    ['AmountInTransactionCurrency', 'amount in transaction currency'],
+    ['Fatura_No', 'fatura no']
+  ])('%s başlığını %s biçimine getirir', (raw, expected) => {
+    expect(normalizeLabel(raw)).toBe(expected);
+  });
+});
+
 describe('parseCsvShared', () => {
   beforeEach(() => clearParseCache());
 

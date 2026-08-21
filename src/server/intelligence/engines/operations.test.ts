@@ -81,4 +81,24 @@ describe('Operations Specialized Engine', () => {
     expect(result.averageDowntimeMinutes).toBe(15);
     expect(result.warnings.some((w) => w.startsWith('OLCUM_YOK'))).toBe(true);
   });
+
+  it('makine ariza bayraklarindan oran ve tur dagilimi hesaplar', () => {
+    const csv = [
+      'UDI,Product ID,Machine failure,TWF,HDF,PWF,OSF,RNF',
+      '1,M1,0,0,0,0,0,0',
+      '2,M2,1,1,0,0,0,0',
+      '3,M3,1,0,1,0,0,0',
+      '4,M4,0,0,0,0,0,0'
+    ].join('\n');
+    const result = analyzeOperationsDataset(csv);
+
+    expect(result.failureCount).toBe(2);
+    expect(result.failureRatePct).toBe(50);
+    expect(result.failureBreakdown).toEqual([
+      { failureType: 'TWF', count: 1, ratePct: 25 },
+      { failureType: 'HDF', count: 1, ratePct: 25 }
+    ]);
+    expect(result.rowsAnalyzed).toBe(4);
+    expect(result.sourceColumns.failure).toBe('Machine failure');
+  });
 });

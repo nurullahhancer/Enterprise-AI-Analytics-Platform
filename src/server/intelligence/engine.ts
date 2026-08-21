@@ -1,6 +1,10 @@
 import { buildDatasetProfile } from './profiler';
 import { classifyDataset } from './classifier';
 import { evaluateDataQuality } from './quality';
+import { buildSemanticColumnMapping } from './semanticMapper';
+import { detectCapabilities, detectDatasetSubtype } from './capabilityEngine';
+import { buildDynamicResultsConfig } from './resultsEngine';
+import { recordSemanticAnalysis } from '../../lib/metrics';
 import type { DatasetIntelligence, DatasetType } from './types';
 
 const RECOMMENDED_ANALYSES_MAP: Record<DatasetType, string[]> = {
@@ -13,7 +17,7 @@ const RECOMMENDED_ANALYSES_MAP: Record<DatasetType, string[]> = {
   generic_tabular: ['Genel KPI & İstatistiksel Özet', 'Kolon Korelasyonları', 'Aykırı Değer Tespiti']
 };
 
-export const CURRENT_PROFILE_VERSION = 1;
+export const CURRENT_PROFILE_VERSION = 3;
 
 export function analyzeDatasetIntelligence(
   fileContent: string,
@@ -21,8 +25,24 @@ export function analyzeDatasetIntelligence(
   filename = 'dataset.csv',
   userOverride?: DatasetType | null
 ): DatasetIntelligence {
+  const mappingStarted = performance.now();
   const profile = buildDatasetProfile(fileContent, filename);
   const classification = classifyDataset(profile, userOverride);
+  const semanticMapping = buildSemanticColumnMapping(profile, classification.primaryType);
+  const datasetSubtype = detectDatasetSubtype(semanticMapping);
+  semanticMapping.datasetSubtype = datasetSubtype;
+  const capabilities = detectCapabilities(semanticMapping);
+  const mappingDurationMs = performance.now() - mappingStarted;
+  const resultsStarted = performance.now();
+  const resultsConfig = buildDynamicResultsConfig(semanticMapping, capabilities);
+  recordSemanticAnalysis({
+    accepted: semanticMapping.fields.filter((field) => field.status === 'mapped').length,
+    reviews: semanticMapping.fields.filter((field) => field.status === 'ambiguous').length,
+    conflicts: semanticMapping.conflicts.length,
+    unsupportedCapabilities: capabilities.filter((capability) => capability.status === 'UNAVAILABLE').length,
+    mappingDurationMs,
+    resultsDurationMs: performance.now() - resultsStarted
+  });
   const quality = evaluateDataQuality(profile, classification.primaryType);
 
   const baseRecommendations = RECOMMENDED_ANALYSES_MAP[classification.primaryType] || RECOMMENDED_ANALYSES_MAP.generic_tabular;
@@ -30,13 +50,20 @@ export function analyzeDatasetIntelligence(
     (secType) => RECOMMENDED_ANALYSES_MAP[secType]?.slice(0, 2) || []
   );
 
-  const recommendedAnalyses = Array.from(new Set([...baseRecommendations, ...secondaryRecommendations]));
+  const capabilityRecommendations = capabilities
+    .filter((capability) => capability.status !== 'UNAVAILABLE')
+    .map((capability) => capability.label);
+  const recommendedAnalyses = Array.from(new Set([...capabilityRecommendations, ...baseRecommendations, ...secondaryRecommendations]));
 
   return {
     datasetId,
     profileVersion: CURRENT_PROFILE_VERSION,
     profile,
     classification,
+    semanticMapping,
+    datasetSubtype,
+    capabilities,
+    resultsConfig,
     quality,
     recommendedAnalyses,
     computedAt: new Date().toISOString()

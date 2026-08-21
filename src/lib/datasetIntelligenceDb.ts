@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
 import { database } from './database';
 import { databaseReady } from './db';
-import type { DatasetIntelligence, DatasetProfile, SemanticClassification, QualityResult, DatasetType } from '../server/intelligence/types';
+import type { DatasetIntelligence, DatasetProfile, SemanticClassification, SemanticColumnMapping, QualityResult, DatasetType } from '../server/intelligence/types';
 import { analyzeDatasetIntelligence, CURRENT_PROFILE_VERSION } from '../server/intelligence/engine';
+import { buildSemanticColumnMapping } from '../server/intelligence/semanticMapper';
+import { detectCapabilities, detectDatasetSubtype } from '../server/intelligence/capabilityEngine';
+import { buildDynamicResultsConfig } from '../server/intelligence/resultsEngine';
+import { SEMANTIC_REGISTRY_VERSION } from '../server/intelligence/semanticRegistry';
 import logger from './logger';
 
 async function ready(): Promise<void> {
@@ -16,6 +20,7 @@ interface DatasetIntelligenceRow {
   profile_version: number;
   profile: string;
   classification: string;
+  semantic_mapping: string | null;
   quality: string;
   user_override_type: string | null;
   user_override_by: string | null;
@@ -50,22 +55,27 @@ export async function saveDatasetIntelligence(
     if (userOverrideType) {
       intelligence.classification.primaryType = userOverrideType as DatasetType;
       intelligence.classification.source = 'user_override';
+      if (intelligence.semanticMapping.datasetType !== userOverrideType) {
+        intelligence.semanticMapping = buildSemanticColumnMapping(intelligence.profile, userOverrideType as DatasetType);
+      }
     }
 
     const profileJson = JSON.stringify(intelligence.profile);
     const classificationJson = JSON.stringify(intelligence.classification);
+    const semanticMappingJson = JSON.stringify(intelligence.semanticMapping);
     const qualityJson = JSON.stringify(intelligence.quality);
 
     if (existing) {
       await tx.run(
         `UPDATE dataset_intelligence 
-         SET profile_version = ?, profile = ?, classification = ?, quality = ?, 
+         SET profile_version = ?, profile = ?, classification = ?, semantic_mapping = ?, quality = ?,
              user_override_type = ?, user_override_by = ?, user_override_at = ?, updated_at = ?
          WHERE organization_id = ? AND dataset_id = ?`,
         [
           intelligence.profileVersion,
           profileJson,
           classificationJson,
+          semanticMappingJson,
           qualityJson,
           userOverrideType,
           userOverrideBy,
@@ -78,9 +88,9 @@ export async function saveDatasetIntelligence(
     } else {
       await tx.run(
         `INSERT INTO dataset_intelligence (
-          id, organization_id, dataset_id, profile_version, profile, classification, quality,
+          id, organization_id, dataset_id, profile_version, profile, classification, semantic_mapping, quality,
           user_override_type, user_override_by, user_override_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           organizationId,
@@ -88,6 +98,7 @@ export async function saveDatasetIntelligence(
           intelligence.profileVersion,
           profileJson,
           classificationJson,
+          semanticMappingJson,
           qualityJson,
           userOverrideType,
           userOverrideBy,
@@ -124,12 +135,25 @@ export async function getDatasetIntelligence(
         classification.primaryType = row.user_override_type as DatasetType;
         classification.source = 'user_override';
       }
+      const storedMapping = row.semantic_mapping
+        ? JSON.parse(row.semantic_mapping) as SemanticColumnMapping
+        : null;
+      const semanticMapping = storedMapping?.datasetType === classification.primaryType && storedMapping.version === SEMANTIC_REGISTRY_VERSION
+        ? storedMapping
+        : buildSemanticColumnMapping(profile, classification.primaryType);
+      const datasetSubtype = detectDatasetSubtype(semanticMapping);
+      semanticMapping.datasetSubtype = datasetSubtype;
+      const capabilities = detectCapabilities(semanticMapping);
 
       return {
         datasetId: row.dataset_id,
         profileVersion: row.profile_version,
         profile,
         classification,
+        semanticMapping,
+        datasetSubtype,
+        capabilities,
+        resultsConfig: buildDynamicResultsConfig(semanticMapping, capabilities),
         quality,
         recommendedAnalyses: [],
         computedAt: row.updated_at || row.created_at
@@ -178,15 +202,44 @@ export async function updateDatasetIntelligenceOverride(
 
     const profile = JSON.parse(row.profile) as DatasetProfile;
     const quality = JSON.parse(row.quality) as QualityResult;
+    const semanticMapping = buildSemanticColumnMapping(profile, overrideType);
+    const datasetSubtype = detectDatasetSubtype(semanticMapping);
+    semanticMapping.datasetSubtype = datasetSubtype;
+    const capabilities = detectCapabilities(semanticMapping);
+    await tx.run(
+      `UPDATE dataset_intelligence SET semantic_mapping = ? WHERE organization_id = ? AND dataset_id = ?`,
+      [JSON.stringify(semanticMapping), organizationId, datasetId]
+    );
 
     return {
       datasetId,
       profileVersion: row.profile_version,
       profile,
       classification,
+      semanticMapping,
+      datasetSubtype,
+      capabilities,
+      resultsConfig: buildDynamicResultsConfig(semanticMapping, capabilities),
       quality,
       recommendedAnalyses: [],
       computedAt: now
     };
+  });
+}
+
+export async function updateDatasetSemanticMapping(
+  organizationId: string,
+  datasetId: string,
+  semanticMapping: SemanticColumnMapping
+): Promise<boolean> {
+  await ready();
+  const now = new Date().toISOString();
+  return database.tenantTransaction(organizationId, async (tx) => {
+    const result = await tx.run(
+      `UPDATE dataset_intelligence SET semantic_mapping = ?, updated_at = ?
+       WHERE organization_id = ? AND dataset_id = ?`,
+      [JSON.stringify(semanticMapping), now, organizationId, datasetId]
+    );
+    return result.changes > 0;
   });
 }

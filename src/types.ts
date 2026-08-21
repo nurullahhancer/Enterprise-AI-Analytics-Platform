@@ -129,6 +129,10 @@ export interface DatasetIntelligenceSummary {
     matchedSignals: string[];
     source: 'auto' | 'user_override';
   };
+  semanticMapping: import('./server/intelligence/types').SemanticColumnMapping;
+  datasetSubtype?: import('./server/intelligence/types').DatasetSubtype;
+  capabilities?: import('./server/intelligence/types').DatasetCapability[];
+  resultsConfig?: import('./server/intelligence/types').DynamicResultsConfig;
   quality: QualityResult;
   recommendedAnalyses: string[];
   computedAt: string;
@@ -156,5 +160,6 @@ export type {
   FeedbackSpecializedAnalysis,
   RootCauseDriver,
   RootCauseAnalysisResult,
-  SpecializedAnalysisResult
+  SpecializedAnalysisResult,
+  SemanticColumnMapping
 } from './server/intelligence/types';

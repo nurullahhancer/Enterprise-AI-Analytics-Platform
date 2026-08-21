@@ -1,4 +1,4 @@
-import { parseCsvShared, inferColumnKind, ColumnKind, isIdentifierHeader, columnToNumbers, columnToDates } from '../ml/parser';
+import { parseCsvShared, inferColumnKind, ColumnKind, isIdentifierHeader, columnToNumbers, columnToDates, formatDateOnly, normalizeLabel } from '../ml/parser';
 import type { DatasetProfile, DetailedColumnProfile, ColumnRole, DateFrequency, DateColumnInfo, TargetCandidate } from './types';
 
 /**
@@ -44,6 +44,16 @@ export function deduceColumnRole(
   avgTextLength: number,
   validDateRate: number
 ): ColumnRole {
+  const normalizedHeader = normalizeLabel(header);
+  // Açık semantik başlık, küçük örneklemdeki kardinalite sezgisinden üstündür.
+  // Dört farklı kısa yorumun tamamı benzersiz diye kolon kimlik alanı olmaz.
+  if (/(^| )(yorum|comment|review|feedback|geri bildirim|sikayet|complaint|gorus|opinion|mesaj|message)( |$)/.test(normalizedHeader)) {
+    return 'text';
+  }
+  // Uzun ürün adları anlatı/yorum değildir; katalog boyutudur.
+  if (/(^| )(item name|itemname|product name|productname|urun adi|urunadi|mal adi|maladi|category|kategori|brand|marka)( |$)/.test(normalizedHeader)) {
+    return 'dimension';
+  }
   // 1. Long text (reviews, feedback, comments, descriptions)
   if (avgTextLength > 35 || (colType === 'text' && avgTextLength > 20)) {
     return 'text';
@@ -170,7 +180,21 @@ export function buildDatasetProfile(fileContent: string, _filename = 'dataset.cs
     let outlierRate = 0;
     let variance = 0;
 
-    if (numericValues.length > 0) {
+    /**
+     * İstatistikler yalnızca SAYISAL kolonlara aittir.
+     *
+     * Ölçüldü: tür denetimi olmadığında "05/01/2023" tarihi eğik çizgileri
+     * atılıp 5.012.023 sayısına dönüşüyor ve kullanıcı "Veri Profili"
+     * ekranında `invoice_date` için min=1.122.023, ortalama=13.252.023 gibi
+     * hiçbir anlamı olmayan değerler görüyordu. Üstelik aynı ekranda doğru
+     * tarih aralığı da ayrıca yazıyordu: aynı kolon için iki çelişen bilgi.
+     *
+     * Aynı sorun rakamdan oluşan belge numaralarında da vardı — bir fatura
+     * numarasının ortalaması diye bir büyüklük yoktur.
+     */
+    const istatistikUygun = type === 'numeric' || type === 'currency';
+
+    if (istatistikUygun && numericValues.length > 0) {
       const sortedNums = [...numericValues].sort((a, b) => a - b);
       min = sortedNums[0];
       max = sortedNums[sortedNums.length - 1];
@@ -206,8 +230,10 @@ export function buildDatasetProfile(fileContent: string, _filename = 'dataset.cs
 
     if (parsedDates.length >= 3 && validDateRate >= 0.5) {
       const sortedTimes = parsedDates.map((d) => d.getTime()).sort((a, b) => a - b);
-      const minD = new Date(sortedTimes[0]).toISOString().split('T')[0];
-      const maxD = new Date(sortedTimes[sortedTimes.length - 1]).toISOString().split('T')[0];
+      // `toISOString()` UTC'ye çevirir ve yerel bir tarihi bir gün geriye
+      // kaydırabilir; `formatDateOnly` yerel takvim gününü korur.
+      const minD = formatDateOnly(new Date(sortedTimes[0]));
+      const maxD = formatDateOnly(new Date(sortedTimes[sortedTimes.length - 1]));
 
       if (minDatasetDate === null || sortedTimes[0] < minDatasetDate) minDatasetDate = sortedTimes[0];
       if (maxDatasetDate === null || sortedTimes[sortedTimes.length - 1] > maxDatasetDate) maxDatasetDate = sortedTimes[sortedTimes.length - 1];

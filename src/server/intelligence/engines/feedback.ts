@@ -1,5 +1,7 @@
-import { normalizeLabel, parseCsvShared, toNumber } from '../../ml/parser';
-import type { FeedbackSpecializedAnalysis } from '../types';
+import { columnToNumbers, normalizeLabel, parseCsvShared } from '../../ml/parser';
+import type { FeedbackSpecializedAnalysis, SemanticColumnMapping } from '../types';
+import { semanticColumnIndexOrFallback } from '../semanticMapper';
+import { classifyTurkishSentiment, normalizeTurkishReview } from '../turkishSentiment';
 
 /**
  * Sayı çevrimi paylaşılan çözümleyiciye devredildi.
@@ -12,8 +14,8 @@ import type { FeedbackSpecializedAnalysis } from '../types';
  * Çözülemeyen değer eskiden 0 dönüyordu; 0 gerçek bir ölçümmüş gibi
  * ortalamalara giriyordu. Artık `null` döner ve çağıran taraf atlar.
  */
-function parseNum(val: string): number | null {
-  return toNumber(val);
+function parseColumn(values: string[]): Array<number | null> {
+  return columnToNumbers(values);
 }
 
 /**
@@ -34,9 +36,6 @@ function inferScoreScale(values: number[]): number | null {
   return null;
 }
 
-const POSITIVE_WORDS = ['harika', 'mukemmel', 'cok iyi', 'basarili', 'begendim', 'tavsiye', 'kusursuz', 'saglam', 'hizli', 'kaliteli'];
-const NEGATIVE_WORDS = ['kotu', 'kirik', 'bozuk', 'iade', 'yavas', 'gecikti', 'memnun degilim', 'hata', 'problem', 'calismiyor', 'eksik', 'hasarli'];
-
 const THEMES = [
   { key: 'Kargo & Teslimat', keywords: ['kargo', 'teslimat', 'gecikti', 'paket', 'kutu', 'ezik', 'gec'] },
   { key: 'Ürün Kalitesi & Malzeme', keywords: ['kalite', 'malzeme', 'plastik', 'kirik', 'bozuk', 'saglam', 'dokusu'] },
@@ -44,7 +43,7 @@ const THEMES = [
   { key: 'Fiyat & Performans', keywords: ['fiyat', 'performans', 'pahali', 'uygun', 'degmez', 'kurus'] }
 ];
 
-export function analyzeFeedbackDataset(fileContent: string): FeedbackSpecializedAnalysis {
+export function analyzeFeedbackDataset(fileContent: string, semanticMapping?: SemanticColumnMapping): FeedbackSpecializedAnalysis {
   const rows = parseCsvShared(fileContent);
   if (rows.length < 2) {
     return {
@@ -64,12 +63,13 @@ export function analyzeFeedbackDataset(fileContent: string): FeedbackSpecialized
   const body = rows.slice(1);
   const scoreValues: number[] = [];
 
-  const textIdx = headers.findIndex((h) =>
-    h.includes('yorum') || h.includes('metin') || h.includes('feedback') || h.includes('comment') || h.includes('aciklama') || h.includes('text')
-  );
-  const scoreIdx = headers.findIndex((h) =>
+  const textIdx = semanticColumnIndexOrFallback(semanticMapping, 'feedback_text', rawHeaders, headers.findIndex((h) =>
+    h.includes('yorum') || h.includes('metin') || h.includes('feedback') || h.includes('comment') || h.includes('review') ||
+    h.includes('aciklama') || h.includes('text') || h.includes('gorus') || h.includes('degerlendirme') || h.includes('sikayet') || h.includes('mesaj')
+  ));
+  const scoreIdx = semanticColumnIndexOrFallback(semanticMapping, 'rating', rawHeaders, headers.findIndex((h) =>
     h.includes('puan') || h.includes('score') || h.includes('rating') || h.includes('yildiz') || h.includes('star')
-  );
+  ));
 
   let totalScore = 0;
   let scoreEntriesCount = 0;
@@ -85,9 +85,9 @@ export function analyzeFeedbackDataset(fileContent: string): FeedbackSpecialized
   // Puanlar önce toplanır: eşikler ölçeğe göre belirleneceği için tek geçişte
   // karar verilemez. 10'luk bir ölçekte 4 puan "olumlu" değildir; eski kod
   // eşiği 5'lik ölçeğe sabitlediği için 10'luk veride tersine sonuç veriyordu.
-  const perRowScores: Array<number | null> = body.map((row) =>
-    scoreIdx === -1 ? null : parseNum(row[scoreIdx] ?? '')
-  );
+  const perRowScores: Array<number | null> = scoreIdx === -1
+    ? body.map(() => null)
+    : parseColumn(body.map((row) => row[scoreIdx] ?? ''));
   for (const score of perRowScores) {
     if (score !== null) scoreValues.push(score);
   }
@@ -98,7 +98,8 @@ export function analyzeFeedbackDataset(fileContent: string): FeedbackSpecialized
   let rowsSkipped = 0;
 
   body.forEach((row, index) => {
-    const rawText = textIdx !== -1 ? (row[textIdx] || '').toLowerCase() : '';
+    const rawText = textIdx !== -1 ? (row[textIdx] || '') : '';
+    const normalizedText = normalizeTurkishReview(rawText);
     const rating = perRowScores[index];
 
     let sentiment: 'positive' | 'neutral' | 'negative' | null = null;
@@ -110,11 +111,7 @@ export function analyzeFeedbackDataset(fileContent: string): FeedbackSpecialized
       else if (rating >= neutralCut) sentiment = 'neutral';
       else sentiment = 'negative';
     } else if (rawText.trim().length > 0) {
-      const posScore = POSITIVE_WORDS.filter((w) => rawText.includes(w)).length;
-      const negScore = NEGATIVE_WORDS.filter((w) => rawText.includes(w)).length;
-      if (posScore > negScore) sentiment = 'positive';
-      else if (negScore > posScore) sentiment = 'negative';
-      else sentiment = 'neutral';
+      sentiment = classifyTurkishSentiment(rawText).label;
     }
 
     // Ne puan ne metin varsa bu satır hakkında hiçbir şey bilmiyoruz.
@@ -129,7 +126,7 @@ export function analyzeFeedbackDataset(fileContent: string): FeedbackSpecialized
     else neutralCount++;
 
     for (const theme of THEMES) {
-      if (theme.keywords.some((k) => rawText.includes(k))) {
+      if (theme.keywords.some((k) => normalizedText.includes(k))) {
         const item = themeCounts.get(theme.key)!;
         item.count++;
         if (sentiment === 'negative') item.negativeCount++;

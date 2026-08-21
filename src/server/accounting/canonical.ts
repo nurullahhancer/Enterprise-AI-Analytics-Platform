@@ -32,8 +32,28 @@ export const DOCUMENT_TYPE_LABEL: Record<DocumentType, string> = {
   payment_out: 'odeme'
 };
 
+/**
+ * Belge türünün nereden geldiği — **kaydedilen veriye yazılır.**
+ *
+ * Ölçüldü: şablon varsayımı yalnızca önizleme yanıtında duruyordu; kanonik CSV
+ * varsayılan türü kesin bilgi gibi yazıyor ve kayıttan sonra bu bilgi tamamen
+ * kayboluyordu. Belge türü kolonu olmayan bir alış listesi satış şablonuyla
+ * aktarılırsa ciro sessizce şişer ve hiçbir aşamada bunu fark edecek bir işaret
+ * kalmaz. Provenance veriyle birlikte taşınmalıdır.
+ */
+export type DocumentTypeProvenance = 'column' | 'explicit' | 'profile_default';
+
+/** Kanonik CSV'de görünen Türkçe karşılıklar. */
+export const DOCUMENT_TYPE_PROVENANCE_LABEL: Record<DocumentTypeProvenance, string> = {
+  column: 'kolon',
+  explicit: 'secim',
+  profile_default: 'varsayim'
+};
+
 export interface CanonicalDocument {
   documentType: DocumentType;
+  /** Türün veriden mi okunduğu, kullanıcı seçimi mi, şablon varsayımı mı. */
+  documentTypeSource: DocumentTypeProvenance;
   documentNo: string | null;
   documentDate: string | null;   // ISO yyyy-mm-dd
   dueDate: string | null;
@@ -74,6 +94,7 @@ export type CanonicalField = (typeof CANONICAL_FIELDS)[number];
  */
 export const CANONICAL_CSV_HEADERS = [
   'belge_turu',
+  'belge_turu_kaynagi',
   'belge_no',
   'belge_tarihi',
   'vade_tarihi',
@@ -156,7 +177,9 @@ function amountColumns(document: CanonicalDocument): Record<string, string> {
  * kanonik biçimin tanınabilir kalması için korunurlar.
  */
 const CORE_CSV_HEADERS: ReadonlySet<string> = new Set([
-  'belge_turu', 'belge_no', 'belge_tarihi', 'cari_hesap', 'matrah', 'kdv_tutari', 'net_tutar'
+  // `belge_turu_kaynagi` çekirdek kolondur: türün varsayım olduğu bilgisi,
+  // türün kendisi kadar önemlidir ve hiçbir koşulda düşürülmemelidir.
+  'belge_turu', 'belge_turu_kaynagi', 'belge_no', 'belge_tarihi', 'cari_hesap', 'matrah', 'kdv_tutari', 'net_tutar'
 ]);
 
 /**
@@ -189,6 +212,7 @@ function buildRow(document: CanonicalDocument): Record<(typeof CANONICAL_CSV_HEA
     const amounts = amountColumns(document);
     const row: Record<(typeof CANONICAL_CSV_HEADERS)[number], string> = {
       belge_turu: DOCUMENT_TYPE_LABEL[document.documentType],
+      belge_turu_kaynagi: DOCUMENT_TYPE_PROVENANCE_LABEL[document.documentTypeSource],
       belge_no: csvCell(document.documentNo),
       belge_tarihi: csvCell(document.documentDate),
       vade_tarihi: csvCell(document.dueDate),

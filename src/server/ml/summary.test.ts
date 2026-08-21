@@ -44,7 +44,7 @@ describe('buildDatasetSummary — rapora giren rakamlar', () => {
   it('grafik toplami genel toplamla ayni cikar', () => {
     // Grafik satirlari farkli bir ayrac karari kullansaydi ikisi tutmazdi.
     const grafikToplami = ozet.chartData.reduce((toplam, satir) => toplam + satir.ciro, 0);
-    expect(grafikToplami).toBeCloseTo(ozet.totalRevenue, 2);
+    expect(grafikToplami).toBeCloseTo(ozet.totalRevenue!, 2);
   });
 });
 
@@ -62,5 +62,76 @@ describe('buildDataProfile — kolon ozeti', () => {
     const profil = buildDataProfile(turkce);
     const tutar = profil.columns.find((kolon) => kolon.name === 'tutar');
     expect(tutar!.max).toBeCloseTo(2000, 2);
+  });
+});
+
+describe('Özet: karışık para birimi', () => {
+  // Aynı sınıf, farklı modül. Finansal motor karışık para birimini fark edip
+  // toplam üretmiyordu ama pano başlığını besleyen bu özet fonksiyonu
+  // 1000 TRY + 1000 USD + 2000 TRY'yi "₺4.000" diye gösteriyordu.
+  const KARISIK = [
+    'belge_tarihi,cari_hesap,matrah,para_birimi',
+    '2026-01-05,Yurtici,1000,TRY',
+    '2026-01-06,Etsy,1000,USD',
+    '2026-01-07,Yurtici,2000,TRY'
+  ].join('\n');
+
+  it('kur yoksa toplam üretmez', () => {
+    const ozet = buildDatasetSummary(KARISIK, 'karisik.csv');
+    expect(ozet.totalRevenue).toBeNull();
+    expect(ozet.currencies).toEqual(['TRY', 'USD']);
+  });
+
+  it('kur varsa çevirip toplar', () => {
+    const csv = [
+      'belge_tarihi,matrah,para_birimi,kur',
+      '2026-01-05,1000,TRY,1',
+      '2026-01-06,100,USD,40',
+      '2026-01-07,2000,TRY,1'
+    ].join('\n');
+    const ozet = buildDatasetSummary(csv, 'kurlu.csv');
+    expect(ozet.totalRevenue).toBeCloseTo(7000, 2);
+    expect(ozet.reportingCurrency).toBe('TRY');
+  });
+
+  it('tek para birimi varsa davranış değişmez', () => {
+    const csv = ['tarih,ciro,para_birimi', '2026-01-05,1000,TRY', '2026-01-06,2000,TRY'].join('\n');
+    const ozet = buildDatasetSummary(csv, 'tek.csv');
+    expect(ozet.totalRevenue).toBeCloseTo(3000, 2);
+    expect(ozet.currencies).toEqual(['TRY']);
+  });
+
+  it('para birimi kolonu yoksa davranış değişmez', () => {
+    const csv = ['tarih,ciro', '2026-01-05,1000', '2026-01-06,2000'].join('\n');
+    const ozet = buildDatasetSummary(csv, 'yok.csv');
+    expect(ozet.totalRevenue).toBeCloseTo(3000, 2);
+    expect(ozet.currencies).toEqual([]);
+  });
+});
+
+describe('Özet: karışık para biriminde grafik verisi', () => {
+  it('gruplanmış tutarları da üretmez', () => {
+    // "En Yüksek Değerler" listesi 1000 USD'yi ₺1.000 diye gösteriyordu;
+    // aynı çubukta TL ve USD toplanamaz.
+    const csv = [
+      'belge_tarihi,cari_hesap,matrah,para_birimi',
+      '2026-01-05,Yurtici,1000,TRY',
+      '2026-01-06,Etsy,1000,USD',
+      '2026-01-07,Yurtici,2000,TRY'
+    ].join('\n');
+    expect(buildDatasetSummary(csv, 'karisik.csv').chartData).toEqual([]);
+  });
+
+  it('kur varsa grafik verisi çevrilmiş tutarlarla üretilir', () => {
+    const csv = [
+      'belge_tarihi,cari_hesap,matrah,para_birimi,kur',
+      '2026-01-05,Yurtici,1000,TRY,1',
+      '2026-01-06,Etsy,100,USD,40',
+      '2026-01-07,Yurtici,2000,TRY,1'
+    ].join('\n');
+    const ozet = buildDatasetSummary(csv, 'kurlu.csv');
+    expect(ozet.chartData.length).toBeGreaterThan(0);
+    const toplam = ozet.chartData.reduce((t, satir) => t + satir.ciro, 0);
+    expect(toplam).toBeCloseTo(7000, 1);
   });
 });

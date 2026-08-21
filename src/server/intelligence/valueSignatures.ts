@@ -124,8 +124,14 @@ const LOGISTICS_STATUS = new Set([
 ]);
 
 const DOCUMENT_TYPE_LABELS = new Set([
-  'satis', 'alis', 'satis faturasi', 'alis faturasi', 'gider', 'tahsilat', 'odeme',
-  'iade faturasi', 'sales invoice', 'purchase invoice', 'expense', 'payment', 'collection'
+  'satis', 'alis', 'satis faturasi', 'alis faturasi', 'gider', 'gider pusulasi',
+  'tahsilat', 'tahsil fisi', 'tediye', 'tediye fisi', 'odeme', 'mahsup fisi',
+  'iade faturasi', 'sales invoice', 'customer invoice', 'outgoing invoice',
+  'purchase invoice', 'supplier invoice', 'vendor invoice', 'vendor bill', 'incoming invoice',
+  'credit note', 'debit note', 'expense', 'expense claim', 'payment', 'collection',
+  'expense voucher', 'customer payment', 'supplier payment', 'cash receipt',
+  'cash payment', 'cash disbursement', 'journal entry', 'general journal',
+  'accrec', 'accpay'
 ]);
 
 function normalize(value: string): string {
@@ -215,7 +221,9 @@ export function detectColumnSignatures(column: ColumnSampleInput): SignatureMatc
   // tanınır (yorum, şikâyet, açıklama kolonları).
   const averageLength = column.avgTextLength ?? (unique.reduce((sum, value) => sum + value.length, 0) / unique.length);
   const distinctRatio = column.uniqueCount ? column.uniqueCount / Math.max(column.uniqueCount, samples.length) : 1;
-  if (averageLength >= 40 && distinctRatio > 0.5 && !matches.some((match) => match.signature === 'email')) {
+  const normalizedName = normalize(column.name);
+  const structuredBusinessText = /(^| )(item name|itemname|product name|productname|urun adi|urunadi|mal adi|maladi|name surname|namesurname|ad soyad|adsoyad|username|user name|category|kategori|brand|marka|address|adres|location name|lokasyon adi|region|bolge|city|sehir|town|ilce|district|mahalle)( |$)/.test(normalizedName);
+  if (averageLength >= 40 && distinctRatio > 0.5 && !structuredBusinessText && !matches.some((match) => match.signature === 'email')) {
     matches.push({ signature: 'free_text', ratio: 1, description: 'Değerler uzun serbest metin (yorum/açıklama) biçiminde' });
   }
 

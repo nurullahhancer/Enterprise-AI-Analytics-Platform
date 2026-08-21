@@ -1,4 +1,3 @@
-import { normalizeLabel } from '../ml/parser';
 import type { DatasetProfile, QualityResult, QualityIssue, DatasetType } from './types';
 
 export function evaluateDataQuality(profile: DatasetProfile, primaryType?: DatasetType): QualityResult {
@@ -90,18 +89,10 @@ export function evaluateDataQuality(profile: DatasetProfile, primaryType?: Datas
     });
   }
 
-  // 4. Date frequency consistency
-  for (const dateCol of profile.dateColumns) {
-    if (dateCol.frequency === 'irregular') {
-      issues.push({
-        column: dateCol.name,
-        message: `'${dateCol.name}' tarih kolonundaki kayıt aralıkları düzensiz görünüyor.`,
-        severity: 'medium',
-        recommendation: 'Zaman serisi analizi için veriyi günlük/aylık periyotlarda toplulaştırın.'
-      });
-      scoreDeduction += 5;
-    }
-  }
+  // Tarihler arasındaki aralığın düzensiz olması tek başına kalite sorunu
+  // değildir. Satış işlemleri ve doğum tarihleri doğal olarak eşit aralıklı
+  // olmaz. Beklenen bir takvim/cadence bilgisi olmadan ceza vermek, temiz
+  // olay verisini hatalı biçimde kusurlu gösterirdi.
 
   const finalScore = Math.max(0, Math.min(100, Math.round(100 - scoreDeduction)));
 

@@ -96,7 +96,7 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     
     expect(res.status).toBe(401);
     expect(res.body.error.code).toBe('UNAUTHORIZED');
-  });
+  }, 10_000);
 
   it('rejects weak registration data and protects authenticated endpoints', async () => {
     const weak = await request(app)
@@ -120,7 +120,7 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     expect(me.body.user.email).toBe('new-user@enterprise.com');
     expect(me.body.user.role).toBe('admin');
     expect(me.body.organization.organization_id).toBe(me.body.user.tenantId);
-  });
+  }, 10_000);
 
   it('reports the free package clearly when a workspace has no paid subscription', async () => {
     const login = await request(app)
@@ -321,7 +321,7 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     const invalid = await request(app)
       .post('/api/upload')
       .set('Authorization', authorization)
-      .attach('file', Buffer.from('name,value\nA,1'), 'not-csv.txt');
+      .attach('file', Buffer.from('name,value\nA,1'), 'not-tabular.exe');
     const first = await request(app)
       .post('/api/upload')
       .set('Authorization', authorization)
@@ -355,6 +355,24 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     expect(remaining.body[0]).toMatchObject({ id: first.body.id, filename: 'first.csv', is_active: 1 });
   });
 
+  it('TSV dosyasini ek ayar istemeden tablo olarak yukler', async () => {
+    const email = `tsv-upload-${Date.now()}@enterprise.com`;
+    await request(app).post('/api/register').send({ email, name: 'TSV User', password: 'securePassword123' });
+    const login = await request(app).post('/api/login').send({ email, password: 'securePassword123' });
+    const authorization = `Bearer ${login.body.token}`;
+
+    const uploaded = await request(app)
+      .post('/api/upload')
+      .set('Authorization', authorization)
+      .attach('file', Buffer.from('urun\tstok\nKalem\t100\nDefter\t50'), {
+        filename: 'stok.tsv',
+        contentType: 'text/tab-separated-values'
+      });
+
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body).toMatchObject({ filename: 'stok.tsv', rowCount: 2, columnCount: 2 });
+  });
+
   it('accepts a data file larger than the former 10 MB upload limit', async () => {
     const email = `large-dataset-${Date.now()}@enterprise.com`;
     await request(app)
@@ -365,7 +383,7 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
       .send({ email, password: 'securePassword123' });
     const authorization = `Bearer ${login.body.token}`;
     const row = `${'x'.repeat(218)}\n`;
-    const content = Buffer.from(`note\n${row.repeat(49_000)}`);
+    const content = Buffer.from(`note\n${row.repeat(50_001)}`);
 
     const uploaded = await request(app)
       .post('/api/upload')
@@ -373,7 +391,7 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
       .attach('file', content, 'buyuk-veri.csv');
 
     expect(uploaded.status).toBe(200);
-    expect(uploaded.body).toMatchObject({ filename: 'buyuk-veri.csv', rowCount: 49_000, columnCount: 1 });
+    expect(uploaded.body).toMatchObject({ filename: 'buyuk-veri.csv', rowCount: 50_001, columnCount: 1 });
 
     await request(app)
       .delete(`/api/dataset/${uploaded.body.id}`)
@@ -565,6 +583,16 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
     await updateUserRole(first, 'admin');
     await updateUserRole(second, 'admin');
 
+    // "Son yönetici" korumasının deterministik olarak tetiklenmesi için
+    // sistemde SADECE bu iki yönetici kalmalı. Aksi hâlde üçüncü bir yönetici
+    // varken ikisinin de düşürülmesi doğrudur ve test, koruma çalışsa bile
+    // rastgele başarısız olur — nitekim öyle oluyordu.
+    for (const user of await listUsers()) {
+      if (user.role === 'admin' && user.email !== first && user.email !== second) {
+        await updateUserRole(user.email, 'analyst');
+      }
+    }
+
     const results = await Promise.all([
       changeUserRole(first, 'analyst'),
       changeUserRole(second, 'analyst')
@@ -726,10 +754,17 @@ describe('Express JWT Authentication & Registration Integration Tests', () => {
       .send({ email, password: 'securePassword123' });
     await saveDataset(email, 'source.csv', 'category,revenue\nA,10\nB,\nC,30', '', 3, 2);
 
-    const response = await request(app)
+    const unconfirmed = await request(app)
       .post('/api/enterprise/etl/run')
       .set('Authorization', `Bearer ${login.body.token}`)
       .send({ operations: ['imputation', 'type_sync'] });
+    expect(unconfirmed.status).toBe(409);
+    expect(unconfirmed.body.error.code).toBe('ETL_CONFIRMATION_REQUIRED');
+
+    const response = await request(app)
+      .post('/api/enterprise/etl/run')
+      .set('Authorization', `Bearer ${login.body.token}`)
+      .send({ operations: ['imputation', 'type_sync'], confirmed: true });
 
     expect(response.status).toBe(200);
     expect(response.body.dataset.rowCount).toBe(3);

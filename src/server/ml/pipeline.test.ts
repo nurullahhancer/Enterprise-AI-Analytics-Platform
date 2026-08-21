@@ -20,6 +20,19 @@ describe('extractNlpComplaints', () => {
     expect(result.clusters).toEqual([]);
   });
 
+  it('does not interpret product names containing keyword fragments as customer comments', () => {
+    const csvData = `fatura_no,urun,adet,birim_fiyat
+1,COSY SLIPPER SHOES SMALL RED,2,3.75
+2,WOODEN ADVENT CALENDAR RED,1,5.95
+3,EDWARDIAN PARASOL BLACK,4,2.50
+4,DOTCOM POSTAGE,1,10.00
+5,RIBBON REEL STRIPES DESIGN,3,1.25`;
+    const result = extractNlpComplaints(csvData);
+    expect(result.hasComments).toBe(false);
+    expect(result.totalComments).toBe(0);
+    expect(result.columnHeader).toBeNull();
+  });
+
   it('dynamically extracts and categorizes comments from a comment dataset', () => {
     const csvData = `musteri_id,gorus_ve_yorumlar\n101,Kargo cok gec geldi kurye paket getirmedi\n102,Beden dar geldi degisim istiyorum\n103,Kutu ezik ve ambalaj yirtik geldi\n104,Kargo teslimat suresi cok uzundu`;
     const result = extractNlpComplaints(csvData);

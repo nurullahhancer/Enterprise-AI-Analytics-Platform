@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.dates import is_date_like_ratio, parse_dates
+from app.dates import infer_dayfirst, is_date_like_ratio, parse_dates
 
 
 def gunler(series: pd.Series) -> list[str]:
@@ -148,3 +148,50 @@ def test_saat_dilimli_ve_dilimsiz_karisik_kolon_object_dtype_uretmez():
     parsed = parse_dates(pd.Series(["2026-01-05T10:30:00+03:00", "2026-01-06 08:00:00"]))
     assert pd.api.types.is_datetime64_any_dtype(parsed)
     assert parsed.notna().all()
+
+
+# ── Kolon duzeyinde bicim tespiti ──────────────────────────────────────────
+#
+# Gercek veriyle olculdu: yaygin bir perakende veri seti aa/gg/yyyy bicimindeydi.
+# Sabit `dayfirst=True` ile 1000 tarihin 373'u yanlis cozuldu ve uc aylik veri
+# on iki aya yayildi. Tek bir degere bakarak "1/5/2019" cozulemez; kolonun
+# tamamina bakarak cozulebilir.
+
+def test_amerikan_bicimli_kolon_ay_onde_okunur():
+    # 2. bilesen 12'yi asiyor => gun ikinci sirada.
+    series = pd.Series(["1/5/2019", "3/8/2019", "1/27/2019", "2/20/2019"])
+    assert gunler(parse_dates(series)) == ["2019-01-05", "2019-03-08", "2019-01-27", "2019-02-20"]
+
+
+def test_turkce_bicimli_kolon_gun_onde_okunur():
+    # 1. bilesen 12'yi asiyor => gun ilk sirada.
+    series = pd.Series(["5/1/2019", "8/3/2019", "27/1/2019", "20/2/2019"])
+    assert gunler(parse_dates(series)) == ["2019-01-05", "2019-03-08", "2019-01-27", "2019-02-20"]
+
+
+def test_ayirt_edilemeyen_kolon_varsayilana_duser():
+    # Hicbir bilesen 12'yi asmiyor: karar verilemez, Turkce varsayilan gecerli.
+    series = pd.Series(["05.01.2026", "06.02.2026"])
+    assert gunler(parse_dates(series)) == ["2026-01-05", "2026-02-06"]
+    assert gunler(parse_dates(series, dayfirst_default=False)) == ["2026-05-01", "2026-06-02"]
+
+
+def test_karar_gerekcesi_bildirilir():
+    assert infer_dayfirst(pd.Series(["1/27/2019"]).astype("string")) == (False, "ikinci_bilesen_12_asiyor")
+    assert infer_dayfirst(pd.Series(["27/1/2019"]).astype("string")) == (True, "ilk_bilesen_12_asiyor")
+    assert infer_dayfirst(pd.Series(["05.01.2026"]).astype("string")) == (True, "ayirt_edilemedi")
+    assert infer_dayfirst(pd.Series(["abc"]).astype("string")) == (True, "belirsiz_yok")
+
+
+def test_tutarsiz_kolonda_varsayilana_donulur():
+    # Hem "27/1" hem "1/27" iceren kolon tutarsizdir; tek yorum hepsini
+    # dogru cozemez. Sessizce rastgele secmek yerine varsayilana donuyoruz.
+    decision, reason = infer_dayfirst(pd.Series(["27/1/2019", "1/27/2019"]).astype("string"))
+    assert reason == "tutarsiz_kolon"
+    assert decision is True
+
+
+def test_iso_kolon_tespitten_etkilenmez():
+    # ISO degerler ayri yoldan gecer; ayni kolonda aa/gg/yyyy olsa bile bozulmaz.
+    series = pd.Series(["2019-01-25", "1/27/2019"])
+    assert gunler(parse_dates(series)) == ["2019-01-25", "2019-01-27"]

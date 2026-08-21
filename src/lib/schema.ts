@@ -43,7 +43,8 @@ const SAAS_TENANT_TABLES = [
  */
 const DERIVED_TENANT_TABLES = [
   'document_chunks',
-  'dataset_intelligence'
+  'dataset_intelligence',
+  'dataset_manual_costs'
 ] as const;
 
 const POSTGRES_RLS_TABLES = [...BUSINESS_TABLES, ...DERIVED_TENANT_TABLES, ...SAAS_TENANT_TABLES] as const;
@@ -397,6 +398,7 @@ async function createCoreTables(transaction: QueryExecutor): Promise<void> {
       profile_version INTEGER NOT NULL,
       profile TEXT NOT NULL,
       classification TEXT NOT NULL,
+      semantic_mapping TEXT,
       quality TEXT NOT NULL,
       user_override_type TEXT,
       user_override_by TEXT,
@@ -406,8 +408,67 @@ async function createCoreTables(transaction: QueryExecutor): Promise<void> {
     )
   `);
   await transaction.run(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_dataset_intelligence_org_dataset 
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dataset_intelligence_org_dataset
     ON dataset_intelligence(organization_id, dataset_id)
+  `);
+  await transaction.run(`
+    CREATE TABLE IF NOT EXISTS semantic_mapping_feedback (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL REFERENCES saas_organizations(id) ON DELETE CASCADE,
+      dataset_id TEXT NOT NULL,
+      source_column TEXT NOT NULL,
+      system_prediction TEXT,
+      system_confidence REAL NOT NULL DEFAULT 0,
+      user_selection TEXT,
+      dataset_type TEXT NOT NULL,
+      mapper_version INTEGER NOT NULL,
+      global_training_consent INTEGER NOT NULL DEFAULT 0,
+      reason TEXT,
+      created_by TEXT NOT NULL,
+      created_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await transaction.run(`
+    CREATE INDEX IF NOT EXISTS idx_semantic_feedback_org_dataset
+    ON semantic_mapping_feedback(organization_id, dataset_id, created_at)
+  `);
+
+  /**
+   * Kullanıcının ELLE girdiği maliyetler.
+   *
+   * Neden gerekli: motor, maliyeti eksik olan satırlar yüzünden marjı
+   * hesaplamayı reddediyor — doğru ama tek başına işe yaramaz bir davranış.
+   * KOBİ maliyetini bilir, dosyada yazmıyordur sadece. Bu tablo o bilgiyi
+   * kullanıcıdan alır.
+   *
+   * Girilen değer bir VARSAYIM değil, kullanıcının beyan ettiği bir OLGUdur;
+   * bu yüzden saklanır, kim ne zaman girdi kaydedilir ve motor sonucu
+   * "elle girildi" olarak işaretler. Sistem hiçbir maliyeti kendiliğinden
+   * uydurmaz.
+   *
+   * `basis`:
+   *  - `unit` — girilen tutar BİRİM maliyettir, satır maliyeti = tutar × miktar
+   *  - `row`  — girilen tutar SATIR maliyetidir, miktara bakılmaz
+   */
+  await transaction.run(`
+    CREATE TABLE IF NOT EXISTS dataset_manual_costs (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL REFERENCES saas_organizations(id) ON DELETE CASCADE,
+      dataset_id TEXT NOT NULL,
+      key_column TEXT NOT NULL,
+      key_value TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      basis TEXT NOT NULL CHECK (basis IN ('unit', 'row')),
+      currency TEXT,
+      note TEXT,
+      created_by TEXT NOT NULL,
+      created_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at ${timestamp} NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await transaction.run(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dataset_manual_costs_key
+    ON dataset_manual_costs(organization_id, dataset_id, key_column, key_value)
   `);
 
   for (const table of BUSINESS_TABLES) await addColumn(transaction, table, 'organization_id', 'TEXT');
@@ -418,6 +479,7 @@ async function createCoreTables(transaction: QueryExecutor): Promise<void> {
   await addColumn(transaction, 'user_datasets_v2', 'row_count', 'INTEGER NOT NULL DEFAULT 0');
   await addColumn(transaction, 'user_datasets_v2', 'column_count', 'INTEGER NOT NULL DEFAULT 0');
   await addColumn(transaction, 'user_datasets_v2', 'updated_at', `${timestamp} DEFAULT CURRENT_TIMESTAMP`);
+  await addColumn(transaction, 'dataset_intelligence', 'semantic_mapping', 'TEXT');
   await addColumn(transaction, 'user_connections', 'schedule_enabled', 'INTEGER NOT NULL DEFAULT 0');
   await addColumn(transaction, 'user_connections', 'schedule_interval_minutes', 'INTEGER NOT NULL DEFAULT 60');
   await addColumn(transaction, 'user_connections', 'next_sync_at', timestamp);

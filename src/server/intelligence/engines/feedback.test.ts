@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { analyzeFeedbackDataset } from './feedback';
+import { classifyTurkishSentiment } from '../turkishSentiment';
 
 const fixturesDir = path.resolve(__dirname, '../__fixtures__');
 const yorumlar = readFileSync(path.join(fixturesDir, 'yorumlar.csv'), 'utf-8');
@@ -61,5 +62,26 @@ describe('Feedback Specialized Engine', () => {
     const result = analyzeFeedbackDataset(csv);
     expect(result.warnings.some((w) => w.startsWith('YORUM_KOLONU_YOK'))).toBe(true);
     expect(result.averageSentimentScore).not.toBeNull();
+  });
+
+  it('yalnız Türkçe yorum metninden çevrimdışı duygu çıkarır', () => {
+    const csv = [
+      'yorum,referans',
+      '"Ürün gerçekten harika ve çok kaliteli",R-1',
+      '"Bu ürünü aldığıma pişman oldum kesinlikle tavsiye etmiyorum",R-2',
+      '"Çok memnun kaldım kesinlikle tavsiye ederim",R-3',
+      '"Kalitesi çok kötü ve sürekli bağlantı kopuyor",R-4'
+    ].join('\n');
+    const result = analyzeFeedbackDataset(csv);
+
+    expect(result.sentimentDistribution.positive).toBe(2);
+    expect(result.sentimentDistribution.negative).toBe(2);
+    expect(result.sentimentDistribution.neutral).toBe(0);
+  });
+
+  it('Türkçe karakterli olumlu ve olumsuz örnekleri ayırır', () => {
+    expect(classifyTurkishSentiment('Mükemmel bir ürün, çok memnun kaldım').label).toBe('positive');
+    expect(classifyTurkishSentiment('Tam bir hayal kırıklığı, aldığıma pişman oldum').label).toBe('negative');
+    expect(classifyTurkishSentiment('Kötü değil, gayet iyi').label).toBe('positive');
   });
 });

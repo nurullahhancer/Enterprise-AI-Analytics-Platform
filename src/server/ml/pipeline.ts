@@ -83,11 +83,19 @@ export interface DatasetSummary {
   costColumn: string | null;
   churnColumn: string | null;
   returnColumn: string | null;
-  totalRevenue: number;
-  totalCost: number;
+  /**
+   * Karışık para birimi çevrilemiyorsa `null` — 1000 TL ile 1000 USD'nin
+   * toplamı diye bir büyüklük yoktur.
+   */
+  totalRevenue: number | null;
+  totalCost: number | null;
   churnRate: number | null;
   returnRate: number | null;
-  grossMargin: number;
+  grossMargin: number | null;
+  /** Veride görülen para birimleri (alfabetik). Kolon yoksa boş dizi. */
+  currencies: string[];
+  /** Tutarların raporlandığı birim; karışık ve çevrilemiyorsa null. */
+  reportingCurrency: string | null;
   chartData: Array<{ name: string; ciro: number; maliyet: number; churn: number | null }>;
 }
 
@@ -246,9 +254,41 @@ export function buildDatasetSummary(fileContent: string, filename = "dataset.csv
     .map((h, i) => ({ header: h, index: i, values: columnNumbers[i].filter((v): v is number => v !== null) }))
     .filter((c) => c.values.length > 0);
 
+  /**
+   * Para birimi denetimi — finansal motorla **aynı** kural.
+   *
+   * Ölçüldü: finansal motor karışık para birimini fark edip toplam üretmeyi
+   * bıraktıktan sonra bile pano başlığı "₺4.000" yazmaya devam ediyordu,
+   * çünkü o başlığı bu fonksiyon besliyor. Aynı hata sınıfının iki modülde
+   * ayrı ayrı kapatılması gerekiyordu; kullanıcının sayı gördüğü her yer
+   * aynı kuralı uygulamalı.
+   */
+  const currencyIndex = headers.findIndex((header) => /^(para_?birimi|doviz(_?cinsi)?|currency|ccy)$/.test(normalizeLabel(header).replace(/\s+/g, '_')));
+  const rateIndex = headers.findIndex((header) => /^(kur|doviz_?kuru|exchange_?rate)$/.test(normalizeLabel(header).replace(/\s+/g, '_')));
+  const currencies = currencyIndex >= 0
+    ? [...new Set(body.map((row) => (row[currencyIndex] ?? '').trim().toLocaleUpperCase('tr-TR')).filter(Boolean))].sort()
+    : [];
+  const rateValues = rateIndex >= 0 ? columnNumbers[rateIndex] : null;
+  const mixedCurrency = currencies.length > 1;
+  const canConvert = mixedCurrency && rateValues !== null
+    && rateValues.every((rate) => rate !== null && Number.isFinite(rate) && rate > 0);
+  const reportingCurrency = mixedCurrency && !canConvert
+    ? null
+    : (canConvert
+        ? (body.map((row, index) => ({ code: (row[currencyIndex] ?? '').trim().toLocaleUpperCase('tr-TR'), rate: rateValues![index] }))
+            .find((entry) => entry.rate === 1)?.code ?? currencies[0] ?? null)
+        : currencies[0] ?? null);
+  const summable = !(mixedCurrency && !canConvert);
+
   const valueIndex = targetSelection.index;
-  const sumColumn = (index: number) =>
-    index >= 0 ? columnNumbers[index].reduce((sum: number, value) => sum + (value ?? 0), 0) : 0;
+  const sumColumn = (index: number) => {
+    if (index < 0) return 0;
+    return columnNumbers[index].reduce<number>((sum, value, rowIndex) => {
+      if (value === null) return sum;
+      const rate = canConvert ? rateValues![rowIndex] : 1;
+      return sum + value * (rate ?? 1);
+    }, 0);
+  };
   const totalRevenue = sumColumn(valueIndex);
   const totalCost = sumColumn(costIndex);
 
@@ -276,12 +316,13 @@ export function buildDatasetSummary(fileContent: string, filename = "dataset.csv
       const avg = numVals.reduce((s, v) => s + v, 0) / numVals.length;
       calculatedRate = avg <= 1.0 ? avg * 100 : avg;
     } else {
-      const isMatched = (r: string[]) => {
-        const v = r[colIndex];
-        const n = toNumber(v);
-        return n !== null ? n === 1 : isPos(v);
-      };
-      const count = body.filter(isMatched).length;
+      // Bayrak kolonu (0/1 veya "evet/hayır"): sayısal karşılıklar kolon
+      // bütünüyle çözülür ki ayraç kararı her yerde aynı olsun.
+      const flagNumbers = columnToNumbers(body.map((r) => r[colIndex] ?? ''));
+      const count = body.filter((r, i) => {
+        const n = flagNumbers[i];
+        return n !== null ? n === 1 : isPos(r[colIndex]);
+      }).length;
       calculatedRate = body.length === 0 ? 0 : (count / body.length) * 100;
     }
     return { rate: calculatedRate, isAmount: isAmountOrCurrency, isRate: isRateOrPercent };
@@ -298,10 +339,11 @@ export function buildDatasetSummary(fileContent: string, filename = "dataset.csv
   body.forEach((r, i) => {
     const name = regionIndex >= 0 ? r[regionIndex] || `Satır ${i + 1}` : `Satır ${i + 1}`;
     const cur = groups.get(name) ?? { name, ciro: 0, maliyet: 0, churnAmount: 0, churnCount: 0, count: 0, rates: [] };
-    // Grafik satırları da aynı kolon kararını kullanır; aksi hâlde toplam ile
-    // grafiğin toplamı birbirini tutmazdı.
-    const rowCiro = valueIndex >= 0 ? columnNumbers[valueIndex][i] ?? 0 : 0;
-    const rowCost = costIndex >= 0 ? columnNumbers[costIndex][i] ?? 0 : 0;
+    // Grafik satırları da aynı kolon kararını **ve** aynı kur dönüşümünü
+    // kullanır; aksi hâlde toplam ile grafiğin toplamı birbirini tutmazdı.
+    const rowRate = canConvert ? (rateValues![i] ?? 1) : 1;
+    const rowCiro = (valueIndex >= 0 ? columnNumbers[valueIndex][i] ?? 0 : 0) * rowRate;
+    const rowCost = (costIndex >= 0 ? columnNumbers[costIndex][i] ?? 0 : 0) * rowRate;
     cur.ciro += rowCiro;
     cur.maliyet += rowCost;
     cur.count += 1;
@@ -350,12 +392,19 @@ export function buildDatasetSummary(fileContent: string, filename = "dataset.csv
     costColumn: costIndex >= 0 ? headers[costIndex] : null,
     churnColumn: churnIndex >= 0 ? headers[churnIndex] : null,
     returnColumn: returnIndex >= 0 ? headers[returnIndex] : null,
-    totalRevenue: Math.round(totalRevenue * 100) / 100,
-    totalCost: Math.round(totalCost * 100) / 100,
+    // Karışık para birimi çevrilemiyorsa toplanmış hiçbir büyüklük anlamlı
+    // değildir. Oranlar (kayıp/iade) tutar içermediği için etkilenmez.
+    totalRevenue: summable ? Math.round(totalRevenue * 100) / 100 : null,
+    totalCost: summable ? Math.round(totalCost * 100) / 100 : null,
     churnRate: churnRate !== null ? Math.round(churnRate * 10) / 10 : null,
     returnRate: returnRate !== null ? Math.round(returnRate * 10) / 10 : null,
-    grossMargin: Math.round(grossMargin * 10) / 10,
-    chartData
+    grossMargin: summable ? Math.round(grossMargin * 10) / 10 : null,
+    currencies,
+    reportingCurrency,
+    // Karışık para birimi çevrilemiyorsa gruplanmış tutarlar da anlamsızdır:
+    // aynı çubukta TL ve USD toplanamaz, "en yüksek değer" listesi de
+    // 1000 USD'yi ₺1.000 diye gösterirdi.
+    chartData: summable ? chartData : []
   };
 }
 
@@ -644,7 +693,9 @@ export function buildAutomaticInsights(profile: DataProfile, insights: MlInsight
   if (topGroup) items.push({ title: "En yüksek değer öne çıktı", description: `${topGroup.name} grubu ${Math.round(topGroup.ciro).toLocaleString("tr-TR")} değer ile ilk sırada.`, severity: "success", score: 0.95 });
   if (insights.anomalies.data.length > 0) { const a = insights.anomalies.data[0] as any; items.push({ title: "Aykırı değer yakalandı", description: `${a.label} normal dağılımdan ayrışıyor.`, severity: "warning", score: 0.94 }); }
   if (insights.segments.data.length >= 2) { const s = [...insights.segments.data].sort((a: any, b: any) => b.averageValue - a.averageValue)[0] as any; items.push({ title: "Segment farkı oluştu", description: `${s.label} segmenti ortalama değer açısından ayrışıyor.`, severity: "info", score: insights.segments.confidence }); }
-  if (summary.grossMargin !== 0 && summary.costColumn !== null) items.push({ title: "Kârlılık oranı hesaplandı", description: `Brüt kâr oranı yaklaşık %${summary.grossMargin.toFixed(1)}.`, severity: summary.grossMargin < 20 ? "warning" : "success", score: summary.grossMargin < 20 ? 0.81 : 0.78 });
+  // Karışık para birimi yüzünden marj hesaplanamamışsa içgörü üretilmez.
+  const margin = summary.grossMargin;
+  if (margin !== null && margin !== 0 && summary.costColumn !== null) items.push({ title: "Kârlılık oranı hesaplandı", description: `Brüt kâr oranı yaklaşık %${margin.toFixed(1)}.`, severity: margin < 20 ? "warning" : "success", score: margin < 20 ? 0.81 : 0.78 });
   if (riskyColumns.length > 0) items.push({ title: "Veri kalitesi kontrolü önerilir", description: `${riskyColumns.map((c) => c.name).join(", ")} kolonlarında boş değer oranı yüksek.`, severity: "warning", score: 0.86 });
   if (items.length === 0) items.push({ title: "Daha fazla veri gerekli", description: "Veri arttıkça tahmin, anomali ve segment içgörüleri daha anlamlı hale gelecek.", severity: "info", score: 0.5 });
   return { generatedAt: new Date().toISOString(), datasetType: profile.datasetType, rowCount: profile.rowCount, summary: `${profile.rowCount} satır ve ${profile.columnCount} kolon üzerinden ${Math.min(items.length, 5)} otomatik içgörü üretildi.`, items: items.sort((a, b) => b.score - a.score).slice(0, 5) };
@@ -672,7 +723,7 @@ export function recommendWidgets(profile: DataProfile, insights: MlInsightsResul
     general: { total: 'Toplam Değer', risk: 'Risk / Kayıp Oranı', distribution: 'Kategori Bazlı Değer Dağılımı', top: 'En Yüksek Değerler' }
   }[template.key];
   const widgets: DashboardWidget[] = [
-    { id: "kpi-revenue", type: "kpi", title: labels.total, score: summary.totalRevenue > 0 ? 0.96 : 0.55, data: { value: summary.totalRevenue, helper: `${summary.rowCount} satır, ${summary.columnCount} kolon`, format: "currency" } },
+    { id: "kpi-revenue", type: "kpi", title: labels.total, score: (summary.totalRevenue ?? 0) > 0 ? 0.96 : 0.55, data: { value: summary.totalRevenue, helper: `${summary.rowCount} satır, ${summary.columnCount} kolon`, format: "currency" } },
     { id: "kpi-risk", type: "kpi", title: labels.risk, score: (summary.churnRate !== null && summary.churnRate > 0) || (summary.returnRate !== null && summary.returnRate > 0) ? 0.9 : ((summary.churnRate !== null || summary.returnRate !== null) ? 0.5 : 0), data: { value: summary.churnRate ?? summary.returnRate ?? null, helper: (summary.churnRate !== null || summary.returnRate !== null) ? "Yüklenen veriden otomatik hesaplandı" : "Hesaplanamadı", format: "percent" } },
     { id: "trend", type: "trend", title: `${summary.regionColumn || "Kategori"} · ${labels.distribution}`, score: summary.chartData.length > 1 ? 0.88 : 0.35, data: summary.chartData },
     { id: "top-n", type: "topN", title: labels.top, score: summary.chartData.length > 0 ? 0.76 : 0, data: [...summary.chartData].sort((a, b) => b.ciro - a.ciro).slice(0, 5) },
@@ -718,14 +769,14 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
   const headers = rows[0] ?? [];
   const body = rows.slice(1);
 
-  const commentPattern = /yorum|comment|feedback|şikayet|sikayet|review|destek|metin|mesaj|açıklama|aciklama|görüş|gorus|şikayetler/i;
+  const commentHeaderPattern = /(^| )(yorum|comment|feedback|sikayet|review|destek|metin|mesaj|aciklama|gorus)( |$)/;
 
   let targetColIndex = -1;
   let targetColHeader: string | null = null;
   let isExplicitCommentHeader = false;
 
   for (let i = 0; i < headers.length; i++) {
-    if (commentPattern.test(headers[i])) {
+    if (commentHeaderPattern.test(normalizeLabel(headers[i]))) {
       targetColIndex = i;
       targetColHeader = headers[i];
       isExplicitCommentHeader = true;
@@ -738,9 +789,12 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
       const vals = body.map((r) => r[i] ?? '').filter((v) => v.trim().length > 0);
       if (vals.length === 0) continue;
       const avgLen = vals.reduce((s, v) => s + v.length, 0) / vals.length;
-      const numericCount = vals.filter((v) => toNumber(v) !== null).length;
-      // Sadece belirgin şekilde uzun metin içeren (ortalama > 25 karakter) kolonları aday seç
-      if (avgLen > 25 && numericCount / vals.length < 0.1) {
+      const numericCount = columnToNumbers(vals).filter((v) => v !== null).length;
+      const distinctRatio = new Set(vals).size / vals.length;
+      // Başlığı belirsiz bir kolon ancak gerçekten serbest metin görünümündeyse
+      // adaydır. Ürün adları/açıklamaları çoğunlukla 20-30 karakterdir ve NLP
+      // yorumu değildir.
+      if (avgLen >= 40 && distinctRatio > 0.5 && numericCount / vals.length < 0.1) {
         targetColIndex = i;
         targetColHeader = headers[i];
         break;
@@ -760,22 +814,25 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
     return { hasComments: false, totalComments: 0, topComplaint: null, clusters: [], columnHeader: null };
   }
 
-  const topicDefinitions: Array<{ topic: string; pattern: RegExp }> = [
-    { topic: 'Kargo ve Teslimat Gecikmesi', pattern: /kargo|gecikme|teslimat|kurye|varış|posta|geç geldi|gec geldi|ulaşmadı|ulasmadi|teslim/i },
-    { topic: 'Beden / Ebat Uyuşmazlığı', pattern: /beden|ebat|ölçü|olcu|küçük|kucuk|büyük|buyuk|dar|bol|kesim|numara|boyut/i },
-    { topic: 'Ambalaj / Paket Kutusunda Hasar', pattern: /ambalaj|paket|kutu|hasar|yırtık|yirtik|ezik|kırık|kirik|patlak|deforme/i },
-    { topic: 'Ürün Kalitesi ve Kusur', pattern: /kalite|kumaş|kumas|ip|renk|soluk|kusur|bozuk|çabuk|cabuk|kötü|kotu|kalitesiz/i },
-    { topic: 'Fiyat / İade ve Fatura İşlemleri', pattern: /fiyat|iade|ücret|ucret|pahalı|pahali|fatura|ödeme|odeme|para|tutar/i },
-    { topic: 'Müşteri Hizmetleri ve Destek', pattern: /müşteri|musteri|destek|iletişim|iletisim|cevap|telefon|temsilci|ilgisiz/i }
+  const topicDefinitions: Array<{ topic: string; keywords: string[] }> = [
+    { topic: 'Kargo ve Teslimat Gecikmesi', keywords: ['kargo', 'gecikme', 'teslimat', 'kurye', 'varis', 'posta', 'gec geldi', 'ulasmadi', 'teslim'] },
+    { topic: 'Beden / Ebat Uyuşmazlığı', keywords: ['beden', 'ebat', 'olcu', 'kucuk', 'buyuk', 'dar', 'bol', 'kesim', 'numara', 'boyut'] },
+    { topic: 'Ambalaj / Paket Kutusunda Hasar', keywords: ['ambalaj', 'paket', 'kutu', 'hasar', 'yirtik', 'ezik', 'kirik', 'patlak', 'deforme'] },
+    { topic: 'Ürün Kalitesi ve Kusur', keywords: ['kalite', 'kumas', 'ip', 'renk', 'soluk', 'kusur', 'bozuk', 'cabuk', 'kotu', 'kalitesiz'] },
+    { topic: 'Fiyat / İade ve Fatura İşlemleri', keywords: ['fiyat', 'iade', 'ucret', 'pahali', 'fatura', 'odeme', 'para', 'tutar'] },
+    { topic: 'Müşteri Hizmetleri ve Destek', keywords: ['musteri', 'destek', 'iletisim', 'cevap', 'telefon', 'temsilci', 'ilgisiz'] }
   ];
 
   const counts: Record<string, number> = {};
+  let matchedComplaintCount = 0;
 
   for (const comment of comments) {
+    const searchable = ` ${normalizeLabel(comment)} `;
     let matched = false;
     for (const def of topicDefinitions) {
-      if (def.pattern.test(comment)) {
+      if (def.keywords.some((keyword) => searchable.includes(` ${keyword} `))) {
         counts[def.topic] = (counts[def.topic] || 0) + 1;
+        matchedComplaintCount += 1;
         matched = true;
         break;
       }
@@ -788,7 +845,8 @@ export function extractNlpComplaints(fileContent: string): NlpAnalysisResult {
   const otherCount = counts['Diğer Müşteri Geri Bildirimleri'] || 0;
   // Eğer kolon açıkça bir yorum kolonu değilse ve hiçbir yorum bir şikayet/destek konusuna uymadıysa (hepsi "Diğer" ise)
   // bu kolon bir geri bildirim kolonu değildir (örn: Kategori, Durum, Şehir vb.).
-  if (!isExplicitCommentHeader && otherCount === comments.length) {
+  const minimumFallbackEvidence = Math.max(3, Math.ceil(comments.length * 0.05));
+  if (!isExplicitCommentHeader && matchedComplaintCount < minimumFallbackEvidence) {
     return { hasComments: false, totalComments: 0, topComplaint: null, clusters: [], columnHeader: null };
   }
 

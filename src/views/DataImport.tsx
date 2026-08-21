@@ -53,12 +53,20 @@ interface DocumentMeta {
 
 interface AnalysisGroup {
   datasetIds: number[];
+  /**
+   * Analizi gerçekten yöneten dosya. `is_active` bayrağı tek başına yeterli
+   * değil: kapsam dışı bırakılan bir dosya aktif işaretli kalabiliyor ve
+   * ekranda "Ana Dosya" rozeti yanlış dosyanın üstünde görünüyordu.
+   */
+  anchorDatasetId: number | null;
   datasetCount: number;
   selectedDatasetCount: number;
   excludedFilenames: string[];
   filename: string | null;
   rowCount: number;
   columnCount: number;
+  scopeReason?: 'READY' | 'NO_DATASET' | 'ALL_EXCLUDED';
+  scopeMessage?: string | null;
 }
 
 interface DataImportProps {
@@ -114,6 +122,8 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
   const [documents, setDocuments] = useState<DocumentMeta[]>([]);
   const [activeIntelligence, setActiveIntelligence] = useState<DatasetIntelligenceSummary | null>(null);
   const [isSuggestingType, setIsSuggestingType] = useState(false);
+  const [isResolvingSemantics, setIsResolvingSemantics] = useState(false);
+  const [confirmingMapping, setConfirmingMapping] = useState<string | null>(null);
   const [typeSuggestion, setTypeSuggestion] = useState<{ type: DatasetType; reason: string; confidence: string } | null>(null);
   const [isChangingTypeOpen, setIsChangingTypeOpen] = useState(false);
   const [isUpdatingType, setIsUpdatingType] = useState(false);
@@ -124,6 +134,7 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
   const [scopingId, setScopingId] = useState<number | null>(null);
   const [focusingId, setFocusingId] = useState<number | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
+  const [pendingXmlFile, setPendingXmlFile] = useState<File | null>(null);
 
   const canWrite = user.role === 'admin' || user.role === 'analyst';
   const canManageConnections = user.role === 'admin';
@@ -222,6 +233,58 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
     }
   };
 
+  const handleResolveSemantics = async () => {
+    if (!activeIntelligence || !canWrite || !activeIntelligence.semanticMapping?.requiresExpertReview) return;
+    setIsResolvingSemantics(true);
+    try {
+      const response = await apiFetch(getApiUrl(`/api/dataset/${activeIntelligence.datasetId}/intelligence/resolve-semantics`), {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' }
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data?.error?.message || 'Kolon belirsizlikleri çözümlenemedi.');
+      setActiveIntelligence((current) => current ? { ...current, semanticMapping: data.mapping } : current);
+      const resolvedCount = Array.isArray(data.decisions)
+        ? data.decisions.filter((decision: { column?: string | null }) => Boolean(decision.column)).length
+        : 0;
+      setNotice({
+        type: 'success',
+        text: resolvedCount > 0
+          ? `İkinci uzman ${resolvedCount} kolon belirsizliğini çözdü.`
+          : 'İkinci uzman yeterli kanıt bulamadı; belirsiz alanlar güvenli biçimde boş bırakıldı.'
+      });
+    } catch (err) {
+      setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Kolon belirsizlikleri çözümlenemedi.' });
+    } finally {
+      setIsResolvingSemantics(false);
+    }
+  };
+
+  const handleConfirmMapping = async (sourceColumn: string, semanticType: string | null) => {
+    if (!activeIntelligence || !canWrite) return;
+    setConfirmingMapping(`${sourceColumn}:${semanticType ?? 'UNKNOWN'}`);
+    try {
+      const response = await apiFetch(getApiUrl(`/api/dataset/${activeIntelligence.datasetId}/intelligence/confirm-mapping`), {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceColumn, semanticType })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data?.error?.message || 'Kolon eşlemesi kaydedilemedi.');
+      setActiveIntelligence((current) => current ? {
+        ...current,
+        semanticMapping: data.mapping,
+        capabilities: data.capabilities,
+        resultsConfig: data.resultsConfig
+      } : current);
+      setNotice({ type: 'success', text: semanticType ? `${sourceColumn} → ${semanticType} doğrulandı.` : `${sourceColumn} bilinmeyen alan olarak bırakıldı.` });
+    } catch (error) {
+      setNotice({ type: 'error', text: error instanceof Error ? error.message : 'Kolon eşlemesi kaydedilemedi.' });
+    } finally {
+      setConfirmingMapping(null);
+    }
+  };
+
   useEffect(() => {
     void loadSourceData();
   }, [loadSourceData]);
@@ -240,14 +303,12 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
     return formatDate(timestamps.sort((a, b) => Date.parse(b) - Date.parse(a))[0]);
   }, [connections, datasets, documents]);
 
-  const onDrop = useCallback(async (acceptedFiles: File[]) => {
-    const file = acceptedFiles[0];
-    if (!file || !canWrite) return;
-
+  const uploadFile = useCallback(async (file: File, invoiceDirection?: 'sales_invoice' | 'purchase_invoice') => {
     setIsUploading(true);
     setNotice(null);
     const formData = new FormData();
     formData.append('file', file);
+    if (invoiceDirection) formData.append('invoiceDirection', invoiceDirection);
 
     try {
       const response = await apiFetch(getApiUrl('/api/upload'), {
@@ -260,7 +321,7 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
 
       setNotice({
         type: 'success',
-        text: `${data.filename} yüklendi ve ana dosya olarak seçildi: ${Number(data.rowCount).toLocaleString('tr-TR')} satır, ${data.columnCount} sütun.`,
+        text: `${data.filename} yüklendi ve ana dosya olarak seçildi: ${Number(data.rowCount).toLocaleString('tr-TR')} satır, ${data.columnCount} sütun.${data.warning ? ` ${data.warning}` : ''}`,
       });
       await loadSourceData();
     } catch (error) {
@@ -269,6 +330,17 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
       setIsUploading(false);
     }
   }, [canWrite, loadSourceData]);
+
+  const onDrop = useCallback(async (acceptedFiles: File[]) => {
+    const file = acceptedFiles[0];
+    if (!file || !canWrite) return;
+    if (file.name.toLocaleLowerCase('tr-TR').endsWith('.xml')) {
+      setPendingXmlFile(file);
+      setNotice(null);
+      return;
+    }
+    await uploadFile(file);
+  }, [canWrite, uploadFile]);
 
   const handleDelete = async (dataset: DatasetMeta) => {
     if (!canWrite || !window.confirm(`"${dataset.filename}" veri setini silmek istiyor musunuz?`)) return;
@@ -362,13 +434,27 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
+    onDropRejected: (rejections) => {
+      const code = rejections[0]?.errors[0]?.code;
+      setNotice({
+        type: 'error',
+        text: code === 'file-too-large'
+          ? 'Dosya 25 MiB sınırını aşıyor; hiçbir veri yüklenmedi. Büyük veri için Veritabanı/REST bağlantısını kullanın veya dosyayı bölün.'
+          : 'Bu dosya biçimi desteklenmiyor. CSV, TSV, TXT, XLS, XLSX, UBL XML veya JSON dosyası seçin.'
+      });
+    },
     onDragEnter: () => undefined,
     onDragLeave: () => undefined,
     onDragOver: () => undefined,
     accept: {
-      'text/csv': ['.csv'],
+      'text/csv': ['.csv', '.txt'],
+      'text/plain': ['.csv', '.tsv', '.txt'],
+      'text/tab-separated-values': ['.tsv'],
       'application/json': ['.json'],
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
+      'application/vnd.ms-excel': ['.xls'],
+      'application/xml': ['.xml'],
+      'text/xml': ['.xml'],
     },
     multiple: false,
     maxFiles: 1,
@@ -393,6 +479,50 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
 
   return (
     <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-6 p-4 pb-6 md:p-8 lg:p-10">
+      {pendingXmlFile && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="xml-direction-title">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+            <h2 id="xml-direction-title" className="text-lg font-bold text-slate-900 dark:text-white">Bu e-Fatura hangi yönde?</h2>
+            <p className="mt-2 break-all text-xs font-semibold text-indigo-600 dark:text-indigo-300">{pendingXmlFile.name}</p>
+            <p className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
+              Gelir ve giderin ters hesaplanmaması için sistem fatura yönünü tahmin etmez. Dosyanıza uygun seçeneği seçin.
+            </p>
+            <div className="mt-5 grid gap-3 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const file = pendingXmlFile;
+                  setPendingXmlFile(null);
+                  void uploadFile(file, 'sales_invoice');
+                }}
+                className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-left transition-colors hover:bg-emerald-100 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/15"
+              >
+                <span className="block text-sm font-bold text-emerald-800 dark:text-emerald-300">Kestiğim satış faturası</span>
+                <span className="mt-1 block text-xs leading-5 text-emerald-700/75 dark:text-emerald-200/65">Müşteriye düzenledim; satış/gelir olarak incelensin.</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const file = pendingXmlFile;
+                  setPendingXmlFile(null);
+                  void uploadFile(file, 'purchase_invoice');
+                }}
+                className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-left transition-colors hover:bg-amber-100 dark:border-amber-500/25 dark:bg-amber-500/10 dark:hover:bg-amber-500/15"
+              >
+                <span className="block text-sm font-bold text-amber-800 dark:text-amber-300">Gelen alış faturası</span>
+                <span className="mt-1 block text-xs leading-5 text-amber-700/75 dark:text-amber-200/65">Tedarikçiden aldım; alış/gider olarak incelensin.</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPendingXmlFile(null)}
+              className="mt-4 w-full rounded-lg border border-slate-300 px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Vazgeç
+            </button>
+          </div>
+        </div>
+      )}
       <header className="relative flex flex-col gap-4 overflow-hidden rounded-xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-[#111827] md:p-8 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
@@ -537,6 +667,16 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
               {isLoading && <RefreshCw className="h-4 w-4 animate-spin text-slate-400" />}
             </div>
 
+            {analysisGroup?.scopeReason === 'ALL_EXCLUDED' && (
+              <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
+                <p className="font-bold">Hiçbir dosya inceleme kapsamında değil</p>
+                <p className="mt-1">
+                  {analysisGroup.scopeMessage
+                    || 'Dosyalarınız duruyor ama hepsi inceleme dışında bırakılmış. Aşağıdan en az bir dosyayı incelemeye ekleyin; gösterge paneli ve raporlar o zaman dolacak.'}
+                </p>
+              </div>
+            )}
+
             {activeIntelligence && (
               <div className="mb-6 overflow-hidden rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 via-white to-sky-50/50 p-5 shadow-sm dark:border-indigo-900/50 dark:from-[#131b2e] dark:via-[#111827] dark:to-[#0f172a]">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between border-b border-indigo-100 pb-4 dark:border-indigo-900/40">
@@ -650,6 +790,105 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
                     </p>
                   </div>
 
+                  {activeIntelligence.semanticMapping && (
+                    <div className="sm:col-span-2 lg:col-span-3 rounded-lg border border-slate-200 bg-white/70 p-3 dark:border-slate-700 dark:bg-slate-900/40">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-semibold text-slate-700 dark:text-slate-200">Semantik Kolon Eşleme</span>
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            {activeIntelligence.semanticMapping.fields.filter((field) => field.status === 'mapped').length} alan eşlendi
+                            {' · '}zorunlu alan kapsaması %{activeIntelligence.semanticMapping.requiredCoveragePct}
+                            {' · '}{activeIntelligence.semanticMapping.conflicts.length} çakışma
+                          </p>
+                        </div>
+                        {activeIntelligence.semanticMapping.requiresExpertReview && !activeIntelligence.semanticMapping.resolvedAt && canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveSemantics()}
+                            disabled={isResolvingSemantics}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                          >
+                            {isResolvingSemantics ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <BrainCircuit className="h-3.5 w-3.5" />}
+                            Belirsiz kolonları ikinci uzmana sor
+                          </button>
+                        )}
+                        {activeIntelligence.semanticMapping.requiresExpertReview && activeIntelligence.semanticMapping.resolvedAt && (
+                          <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                            İkinci uzman inceledi; kanıtı yetersiz alanlar kullanılmıyor.
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {activeIntelligence.semanticMapping.fields
+                          .filter((field) => field.status === 'mapped')
+                          .slice(0, 10)
+                          .map((field) => (
+                            <span key={field.field} className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                              {field.label}: <strong>{field.column}</strong>{field.source === 'ai_resolved' ? ' · AI' : ''}
+                            </span>
+                          ))}
+                        {activeIntelligence.semanticMapping.fields.some((field) => field.status === 'ambiguous') && (
+                          <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] font-semibold text-amber-700 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+                            {activeIntelligence.semanticMapping.fields.filter((field) => field.status === 'ambiguous').length} alan belirsiz
+                          </span>
+                        )}
+                      </div>
+                      {canWrite && activeIntelligence.semanticMapping.fields.some((field) => field.status === 'ambiguous') && (
+                        <div className="mt-3 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-700">
+                          <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">Kullanıcı doğrulaması gereken alanlar</p>
+                          {activeIntelligence.semanticMapping.fields
+                            .filter((field) => field.status === 'ambiguous')
+                            .slice(0, 8)
+                            .map((field) => (
+                              <div key={`review-${field.field}`} className="rounded-md bg-amber-50/70 p-2 dark:bg-amber-950/20">
+                                <p className="text-[10px] text-amber-800 dark:text-amber-200">
+                                  <strong>{field.label}</strong> ({field.semanticType || field.field}) · {field.conflictReason || 'Ek doğrulama gerekli.'}
+                                </p>
+                                <div className="mt-1.5 flex flex-wrap gap-1">
+                                  {field.candidates.slice(0, 3).map((candidate) => (
+                                    <button
+                                      type="button"
+                                      key={`${field.field}-${candidate.column}`}
+                                      onClick={() => void handleConfirmMapping(candidate.column, field.semanticType || field.field.toUpperCase())}
+                                      disabled={Boolean(confirmingMapping)}
+                                      className="rounded border border-amber-300 bg-white px-2 py-1 text-[10px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
+                                    >
+                                      {candidate.column} · %{Math.round(candidate.score * 100)}
+                                    </button>
+                                  ))}
+                                  {field.candidates[0] && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleConfirmMapping(field.candidates[0].column, null)}
+                                      disabled={Boolean(confirmingMapping)}
+                                      className="rounded border border-slate-300 px-2 py-1 text-[10px] text-slate-600 disabled:opacity-50 dark:border-slate-600 dark:text-slate-300"
+                                    >
+                                      Hiçbiri / bilinmiyor
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+                      {activeIntelligence.capabilities && (
+                        <div className="mt-3 grid gap-1.5 border-t border-slate-200 pt-3 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-700">
+                          {activeIntelligence.capabilities.slice(0, 9).map((capability) => (
+                            <div key={capability.id} className={cn(
+                              'rounded-md border px-2 py-1.5 text-[10px]',
+                              capability.status === 'AVAILABLE' ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/20 dark:text-emerald-200'
+                                : capability.status === 'PARTIAL' ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/20 dark:text-amber-200'
+                                  : 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
+                            )}>
+                              <strong>{capability.label}</strong> · {capability.status}
+                              {capability.status !== 'AVAILABLE' && <p className="mt-0.5">{capability.reason}</p>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-semibold text-slate-500 dark:text-slate-400">Veri Kalite Skoru:</span>
@@ -700,18 +939,37 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
                 <div className="p-10 text-center">
                   <FileSpreadsheet className="mx-auto h-8 w-8 text-slate-300 dark:text-white/25" />
                   <p className="mt-3 text-sm font-bold text-slate-700 dark:text-white">Analiz havuzu boş</p>
-                  <p className="mt-1 text-xs text-slate-400 dark:text-white/40">CSV, Excel veya JSON yükleyin ya da REST kaynağından veri eşitleyin.</p>
+                  <p className="mt-1 text-xs text-slate-400 dark:text-white/40">CSV, Excel, UBL XML veya JSON yükleyin ya da REST kaynağından veri eşitleyin.</p>
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-white/10">
                   {datasets.map((dataset) => {
                     const fromApi = dataset.source_type === 'rest' || dataset.filename.endsWith('_ingest.csv');
                     const lowerName = dataset.filename.toLowerCase();
-                    const isExcel = lowerName.endsWith('.xlsx');
-                    const sourceLabel = dataset.source_type === 'sql' ? 'SQL' : fromApi ? 'REST' : isExcel ? 'EXCEL' : dataset.source_type === 'json' ? 'JSON' : dataset.source_type === 'etl' ? 'ETL' : 'CSV';
+                    const isExcel = lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls');
+                    const sourceLabel = dataset.source_type === 'sql'
+                      ? 'SQL'
+                      : fromApi
+                        ? 'REST'
+                        : isExcel
+                          ? lowerName.endsWith('.xls') ? 'XLS' : 'XLSX'
+                          : lowerName.endsWith('.xml')
+                            ? 'UBL XML'
+                            : lowerName.endsWith('.tsv')
+                              ? 'TSV'
+                              : lowerName.endsWith('.txt')
+                                ? 'TXT'
+                                : dataset.source_type === 'json'
+                                  ? 'JSON'
+                                  : dataset.source_type === 'etl' ? 'ETL' : 'CSV';
                     const included = Number(dataset.include_in_analysis) === 1;
                     const inCurrentGroup = analysisDatasetIds.has(dataset.id);
-                    const isFocus = Number(dataset.is_active) === 1;
+                    // Analiz grubu yüklendiyse tek doğru kaynak çapa kimliğidir.
+                    // Hiçbir dosya kapsamda değilken çapa da yoktur; o durumda
+                    // hiçbir dosyaya "Ana Dosya" demek doğru olmaz.
+                    const isFocus = analysisGroup
+                      ? analysisGroup.anchorDatasetId === dataset.id
+                      : Number(dataset.is_active) === 1;
                     return (
                       <div key={dataset.id} className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between">
                         <div className="flex min-w-0 items-center gap-3">
@@ -801,7 +1059,7 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
           <aside className="min-w-0">
             <div className="mb-4">
               <h2 className="text-lg font-bold text-slate-900 dark:text-white">Dosya yükle</h2>
-              <p className="mt-1 text-xs text-slate-500 dark:text-white/45">CSV, Excel (XLSX) veya JSON · en fazla 25 MiB</p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-white/45">CSV, TSV, TXT, Excel (XLS/XLSX), UBL e-Fatura XML veya JSON · en fazla 25 MiB / 250.000 satır</p>
             </div>
             <div
               {...getRootProps()}
@@ -819,7 +1077,7 @@ export default function DataImport({ user, onNextView, onOpenEnterprise }: DataI
                 {isUploading ? <RefreshCw className="h-5 w-5 animate-spin" /> : <UploadCloud className="h-5 w-5" />}
               </div>
               <p className="mt-4 text-sm font-bold text-slate-800 dark:text-white">
-                {isUploading ? 'Dosya işleniyor' : isDragActive ? 'Dosyayı bırakın' : 'CSV, Excel veya JSON dosyasını sürükleyin'}
+                {isUploading ? 'Dosya işleniyor' : isDragActive ? 'Dosyayı bırakın' : 'CSV, TSV, TXT, Excel, UBL XML veya JSON dosyasını sürükleyin'}
               </p>
               <p className="mt-2 text-xs leading-5 text-slate-400 dark:text-white/35">veya cihazınızdan güvenli bir veri dosyası seçin</p>
               <span className="mt-5 inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold text-slate-600 dark:border-white/15 dark:text-white/70">

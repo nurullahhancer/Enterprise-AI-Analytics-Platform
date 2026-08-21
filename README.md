@@ -73,7 +73,8 @@ Uygulama, yüksek güvenlik standartlarına uygun olarak mikroservis benzeri bir
 * **Kota ve Limit Yönetimi**: Aylık AI/ML kullanım sayaçları, veri boyutu ve üye kısıtlamaları.
 
 ### 🔄 4. Veri İşleme (ETL) ve Konnektörler
-* **CSV / JSON / XLSX İçe Aktarım**: 25 MiB/50.000 satır/500 kolon sınırı; magic-byte, zip-bomb, makro, path traversal ve formül enjeksiyonu kontrolleri.
+* **CSV / TSV / TXT / JSON / XLS / XLSX İçe Aktarım**: 25 MiB/250.000 satır/500 kolon sınırı; uyumlu Excel sayfalarını veri kaybetmeden birleştirme, gerçek dosya imzası, zip-bomb, makro, path traversal ve formül enjeksiyonu kontrolleri.
+* **UBL-TR e-Fatura XML**: `Invoice` ve `CreditNote` belgelerini doğrudan kanonik muhasebe verisine çevirir. Gelir/gideri ters çevirmemek için kullanıcı “kestiğim satış” veya “gelen alış” yönünü açıkça seçer; sistem yön tahmin etmez. `DOCTYPE`/`ENTITY`, aşırı etiket ve derin XML yapıları reddedilir.
 * **REST API Konnektörü**: Şifrelenmiş (AES-256-GCM) ve SSRF korumalı dış REST kaynaklarından anlık görüntü senkronizasyonu.
 * **ETL Pipeline**: Medyan doldurma, IQR aykırı değer temizleme, otomatik şema eşleştirme ve `kaynak_dosya` izleme (lineage).
 
@@ -81,7 +82,7 @@ Uygulama, yüksek güvenlik standartlarına uygun olarak mikroservis benzeri bir
 * **AI İş Yorumları**: Gerçekleştirilen ML analiz çıktılarının NVIDIA / Gemini modelleri ile doğal dile dönüştürülmesi.
 * **PDF & TXT Doküman RAG Havuzu**: PDF ve TXT belgelerinden metin çıkarımı; parçalar kalıcı olarak indekslenir (`document_chunks`, forced RLS altında), gömme vektörleri ile anlamsal arama ve IDF ağırlıklı kelime araması Reciprocal Rank Fusion ile birleştirilir. Yanıtlar `[K1]` biçiminde tıklanabilir kaynak alıntıları taşır; eşik altında kaynak bulunamazsa asistan tahmin yürütmez. Gömme anahtarı yoksa sistem kelime aramasıyla çalışmaya devam eder.
 * **Kimlik Doğrulamalı REST Konnektörü**: Bearer token, özel API anahtarı başlığı, kullanıcı adı/parola veya OAuth2 client-credentials ile korunan uçlardan veri çeker; sayfa/offset/imleç sayfalaması ve kayıt listesi yolu ayarlanabilir. Kimlik bilgileri şifreli saklanır, yanıtlarda dönmez; host izin listesi ve özel ağ reddi aynen geçerlidir.
-* **Muhasebe İçe Aktarma**: Paraşüt, Logo, Mikro, Netsis, Luca, Bizim Hesap ve e-Fatura özet dosyaları için hazır eşleme şablonları; şablonu olmayan dosyada başlıklardan otomatik eşleme. Aktarmadan önce önizleme ve doğrulama raporu (eşleşmeyen kolon, reddedilen satır, mükerrer belge no, tutar tutarsızlığı), ardından kanonik veri seti üretimi (ADR-014).
+* **Geniş İki Dilli Muhasebe İçe Aktarma**: Paraşüt, Logo, Mikro, Netsis, Luca, Bizim Hesap ve e-Fatura özetlerinin yanında QuickBooks, Xero, SAP, Dynamics/Business Central ve Oracle tarzı ERP dışa aktarımlarını da tanır. Türkçe/İngilizce fatura, cari hesap, yevmiye, mizan, banka, KDV/stopaj, bilanço, gelir tablosu, masraf merkezi ve sabit kıymet alanları; `accounts payable/receivable`, `general ledger`, `journal entry`, `trial balance`, `posting date`, `VAT/GST`, `net sales`, `COGS`, `cost center` ve CamelCase teknik başlıklarla birlikte sınıflandırma, metrik ve otomatik eşleme katmanlarında desteklenir. Aktarmadan önce önizleme ve doğrulama raporu (eşleşmeyen kolon, reddedilen satır, mükerrer belge no, tutar tutarsızlığı), ardından kanonik veri seti üretimi yapılır (ADR-014).
 * **Veriye Sor (Doğal Dil Sorgu)**: Türkçe soru, LLM tarafından SQL'e değil kapalı şemalı bir JSON sorgu planına çevrilir; plan kiracının kendi veri setinden türetilen kolon kataloğuna karşı doğrulanır ve deterministik bir motorla çalıştırılır (ADR-013). Sonuç tablosunun üstünde planın Türkçe açıklaması gösterilir, tablo CSV olarak indirilebilir. Geçersiz plana tek düzeltme hakkı verilir; her sorgu üretilen planıyla birlikte denetim kaydına yazılır.
 
 ---
@@ -96,6 +97,25 @@ Uygulama, yüksek güvenlik standartlarına uygun olarak mikroservis benzeri bir
 | **ML Engine** | Python 3.11+, FastAPI, Scikit-learn, Pandas, NumPy |
 | **Ters Proxy & Sunucu** | Nginx, Docker Engine, Docker Compose v2 |
 | **Mobil Kabuk** | Capacitor (Android) |
+
+---
+
+## 📁 Depo Yapısı
+
+| Yol | İçerik |
+|---|---|
+| `src/` | **Çalışan ürün.** React arayüzü (`src/views`, `src/components`) ve Express sunucusu (`src/server`, `src/lib`). |
+| `server.ts` | Uygulama giriş noktası; rotaları ve güvenlik katmanlarını bağlar. |
+| `ml-service/` | Tahmin, anomali ve segmentasyon için FastAPI servisi (Python). Dış ağa kapalıdır. |
+| `docs/` | Mimari karar kayıtları (ADR) ve teknik notlar. |
+| `AI-ARCHITECTURE/` | Yapay zekâ katmanının tasarım dokümanları. |
+| `deploy/`, `infra/` | Nginx, Prometheus, PostgreSQL başlangıç betikleri ve yedekleme yapılandırması. |
+| `android/` | Capacitor Android kabuğu. |
+| `scripts/` | Bakım ve göç betikleri (SQLite→PostgreSQL, embedding backfill, mobil paketleme). |
+| `backend/` | .NET 8 referans servisi. Ürünün çalışma yolunda **değildir**; CI'da ayrı bir iş olarak derlenip test edilir. |
+| `frontend/`, `apps/` | Next.js ve Python referans iskeletleri. Ürün arayüzü `src/` altındadır. |
+
+> Üretimde çalışan yol `src/` + `server.ts` + `ml-service/`'tir. `backend/`, `frontend/` ve `apps/` klasörleri referans amaçlı tutulur; bunları kaldırmak ürünü etkilemez, yalnızca CI'daki ilgili işlerin de kaldırılması gerekir.
 
 ---
 
@@ -162,7 +182,7 @@ unset INITIAL_ADMIN_PASSWORD
 | İşlem / Yetki | Admin | Analyst | Viewer |
 |---|:---:|:---:|:---:|
 | Dashboard, Grafik ve Rapor Görüntüleme | ✅ | ✅ | ✅ |
-| CSV, JSON ve Doküman Yükleme | ✅ | ✅ | ❌ |
+| CSV/JSON/Excel/UBL XML ve Doküman Yükleme | ✅ | ✅ | ❌ |
 | ETL İş Akışı Çalıştırma | ✅ | ✅ | ❌ |
 | ML Analizi ve Tahmin Çalıştırma | ✅ | ✅ | ✅ |
 | REST API Konnektörü Ekleme / Silme | ✅ | ❌ | ❌ |
@@ -195,10 +215,18 @@ Eksiksiz yapılandırma seçenekleri `.env.example` dosyasında yer almaktadır.
 
 ## 🧪 Test ve Doğrulama
 
-Birim ve entegrasyon testlerini çalıştırmak için:
+Depoda **1.221 başarılı otomatik test** bulunur (1.114 Vitest senaryosu + 107 pytest; ayrıca 2 bilinçli olarak atlanan senaryo). Testlerin bir bölümü gerçek, halka
+açık bir perakende veri seti üzerinde çalışır ve beklenen değerler bağımsız olarak
+elle hesaplanmıştır — motorun kendi çıktısından türetilmemiştir. Sayısal doğruluğa
+dair her düzeltme, önceki davranışta başarısız olan bir testle birlikte gelir.
+
+Sayı ve tarih çözümlemesinde tekrar eden hata sınıfı bir kontrolle kapatılmıştır:
+`npm run lint`, tek değer alan çözümleyicilerin analiz kodunda kullanılmasını ve
+yerel kopyalarının tanımlanmasını reddeder (`scripts/check-numeric-parsing.mjs`).
 
 ```bash
-# Lokal ortam doğrulaması
+# Lokal ortam doğrulaması (kural kontrolü + tip kontrolü)
+npm run lint
 npm test
 
 # Docker konteyner test suitleri
@@ -222,5 +250,7 @@ docker compose --profile test run --rm ml-test
 
 ## 📄 Lisans & Telif Hakkı
 
-Bu proje kurumsal kullanım ve SaaS lisanslamasına uygun olarak geliştirilmiştir.  
-© 2026 **Enterprise AI Analytics Platform**. Tüm hakları saklıdır.
+Bu depo **tescilli (proprietary)** yazılım içerir; açık kaynak değildir.
+Kaynağı görüntülemek kullanım hakkı vermez. Ayrıntılar için [LICENSE](LICENSE).
+
+© 2026 Nurullah Hancer. Tüm hakları saklıdır.

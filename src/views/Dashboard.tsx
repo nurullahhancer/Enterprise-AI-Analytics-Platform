@@ -12,6 +12,7 @@ import {
   ArrowUpRight, ArrowDownRight, Compass
 } from 'lucide-react';
 import { apiFetch, authHeaders, getApiUrl } from '../lib/api';
+import CostEntryPanel from '../components/CostEntryPanel';
 import { downloadReport } from '../lib/reports';
 import { cn } from '../lib/utils';
 import type { ForecastTarget, SpecializedAnalysisResult } from '../types';
@@ -60,9 +61,40 @@ interface DynamicDashboardResponse {
     topComplaint: { topic: string; count: number; percentage: number } | null;
   };
   template?: { key: string; label: string; reason: string };
+  intelligence?: {
+    classification: {
+      primaryType: string;
+      confidenceBand: 'high' | 'medium' | 'low';
+    };
+  } | null;
+  capabilities?: Array<{
+    id: string;
+    label: string;
+    status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE';
+    reason: string;
+    missingRequiredFields: string[];
+    optionalMissingFields: string[];
+  }>;
+  resultsConfig?: {
+    datasetSubtype: string;
+    summary: { available: number; partial: number; unavailable: number };
+    widgets: Array<{
+      id: string;
+      title: string;
+      type: string;
+      section: 'executive' | 'detail';
+      metric?: string;
+      dimension?: string;
+      capabilityId?: string;
+      notice?: string;
+      decisionLink?: boolean;
+    }>;
+  } | null;
   specializedAnalysis?: SpecializedAnalysisResult | null;
   /** Sunucunun belirlediği tahmin hedefleri; ilk eleman önerilendir. */
   forecastTargets?: ForecastTarget[];
+  /** Para birimi durumu — veri türünden bağımsız gösterilir. */
+  currency?: { currencies: string[]; reportingCurrency: string | null };
   preference?: { order: string[]; hidden: string[]; updatedAt: string | null };
 }
 
@@ -85,6 +117,7 @@ const emptyDashboard: DynamicDashboardResponse = {
 const formatMoney = (v: number) =>
   new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY', maximumFractionDigits: 0 }).format(v);
 
+const DASH = '—';
 const formatValue = (v: number, fmt?: string) =>
   fmt === 'currency' ? formatMoney(v) : fmt === 'percent' ? `${v.toFixed(1)}%` : new Intl.NumberFormat('tr-TR').format(v);
 
@@ -135,8 +168,19 @@ function KpiWidget({ widget, isDark }: { widget: DashboardWidget; isDark: boolea
     <WidgetShell widget={widget} isDark={isDark}>
       <div className="flex items-center justify-between gap-4 py-1">
         <div>
-          <p className="text-2xl md:text-3xl font-bold tracking-tight text-blue-600 dark:text-blue-400">
-            {formatValue(Number(widget.data.value ?? 0), widget.data.format)}
+          {/* Hesaplanamamış bir değeri 0 diye göstermek, yanlış bir sayıyı
+              doğruymuş gibi sunmaktır: karışık para birimi yüzünden toplam
+              üretilemediğinde ekran "₺0" yazıyordu. Değer yoksa "—" gösterilir
+              ve sebebi yardımcı metinde yazar. */}
+          <p className={cn(
+            'text-2xl md:text-3xl font-bold tracking-tight',
+            widget.data.value === null || widget.data.value === undefined
+              ? 'text-slate-400 dark:text-slate-600'
+              : 'text-blue-600 dark:text-blue-400'
+          )}>
+            {widget.data.value === null || widget.data.value === undefined
+              ? DASH
+              : formatValue(Number(widget.data.value), widget.data.format)}
           </p>
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">{widget.data.helper}</p>
         </div>
@@ -523,9 +567,27 @@ function renderWidget(widget: DashboardWidget, isDark: boolean) {
  * kutusunda anlatıyoruz. Doğrudan `.toLocaleString()` çağırmak, maliyet kolonu
  * olmayan her satış faturası dosyasında sekmeyi çökertiyordu.
  */
-const DASH = '—';
 const money = (value: number | null | undefined): string =>
   typeof value === 'number' && Number.isFinite(value) ? `₺${value.toLocaleString('tr-TR')}` : DASH;
+
+/**
+ * Tutarı BİLİNEN para biriminde gösterir.
+ *
+ * `money` her tutarın önüne ₺ koyuyordu; dosyası dolar cinsinden olan bir
+ * kullanıcı "10.000 USD"yi "₺10.000" olarak görüyordu. Para birimi kolonu
+ * yoksa birim gerçekten bilinmiyordur ve uydurulmaz: sayı sembolsüz yazılır,
+ * bilinmediği bölüm başlığındaki şeritte söylenir.
+ */
+const moneyIn = (value: number | null | undefined, currency: string | null | undefined): string => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DASH;
+  if (!currency) return value.toLocaleString('tr-TR');
+  try {
+    return new Intl.NumberFormat('tr-TR', { style: 'currency', currency, maximumFractionDigits: 2 }).format(value);
+  } catch {
+    // Tanınmayan kod: sembol uydurmak yerine kodun kendisi yazılır.
+    return `${value.toLocaleString('tr-TR')} ${currency}`;
+  }
+};
 const percent = (value: number | null | undefined): string =>
   typeof value === 'number' && Number.isFinite(value) ? `%${value.toLocaleString('tr-TR')}` : DASH;
 
@@ -593,15 +655,97 @@ function MetricCard({ label, value, tone, hint }: { label: string; value: string
   );
 }
 
+function CapabilityNotice({ dashboard }: { dashboard: DynamicDashboardResponse }) {
+  const capabilities = dashboard.capabilities ?? [];
+  const config = dashboard.resultsConfig;
+  if (!config || capabilities.length === 0) return null;
+  const unavailable = capabilities.filter((item) => item.status === 'UNAVAILABLE');
+  const partial = capabilities.filter((item) => item.status === 'PARTIAL');
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-white/5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">Analiz Kapsamı · {config.datasetSubtype}</h3>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {config.summary.available} kullanılabilir · {config.summary.partial} kısmi · {config.summary.unavailable} veri eksikliği nedeniyle kapalı
+          </p>
+        </div>
+        <span className="rounded-full bg-indigo-50 px-3 py-1 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300">
+          {config.widgets.filter((widget) => widget.section === 'executive').length} yönetici özeti bileşeni
+        </span>
+      </div>
+      {(partial.length > 0 || unavailable.length > 0) && (
+        <div className="mt-3 grid gap-2 md:grid-cols-2">
+          {partial.map((item) => (
+            <div key={item.id} className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/20 dark:text-amber-200">
+              <strong>{item.label}: kısmi.</strong> {item.reason}
+            </div>
+          ))}
+          {unavailable.slice(0, 4).map((item) => (
+            <div key={item.id} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+              <strong>{item.label} kullanılamıyor.</strong> {item.reason}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Backend'in semantik sonuç sözleşmesini görünür arayüze çevirir. Hesaplanmış
+ * grafikler aşağıdaki mevcut, yeniden kullanılabilir widget'larda gösterilir;
+ * bu bölüm ise hangi KPI/grafiklerin neden bu veri setine ait olduğunu ve
+ * yönetici özeti/detay ayrımını doğrudan resultsConfig'ten render eder.
+ */
+function ResultsConfigOutline({ dashboard }: { dashboard: DynamicDashboardResponse }) {
+  const widgets = dashboard.resultsConfig?.widgets ?? [];
+  if (widgets.length === 0) return null;
+  const sections = [
+    { id: 'executive' as const, title: 'Yönetici Özeti' },
+    { id: 'detail' as const, title: 'Detaylı Analiz' }
+  ];
+  return (
+    <section className="grid gap-4 lg:grid-cols-2" aria-label="Veri setine özel sonuç planı">
+      {sections.map((section) => {
+        const sectionWidgets = widgets.filter((widget) => widget.section === section.id);
+        if (sectionWidgets.length === 0) return null;
+        return (
+          <div key={section.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-white/5">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">{section.title}</h3>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {sectionWidgets.map((widget) => (
+                <div key={widget.id} className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-900/70">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">{widget.title}</p>
+                  <p className="mt-0.5 text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    {widget.type.replaceAll('_', ' ')}
+                    {widget.metric ? ` · ${widget.metric}` : ''}
+                  </p>
+                  {widget.notice && <p className="mt-1 max-w-xs text-[10px] text-amber-700 dark:text-amber-300">{widget.notice}</p>}
+                  {widget.decisionLink && <p className="mt-1 text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">Karar Merkezi ile ilişkili</p>}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
 function SpecializedDashboardView({
   analysis,
   isDark,
-  isLoading
+  isLoading,
+  onDataChanged
 }: {
   analysis?: SpecializedAnalysisResult | null;
   isDark: boolean;
   isLoading?: boolean;
+  /** Elle maliyet girildiğinde panonun yeniden hesaplanması için. */
+  onDataChanged?: () => void;
 }) {
+  const [isCostPanelOpen, setIsCostPanelOpen] = React.useState(false);
   if (!analysis) {
     // Eskiden burada her koşulda "Hazırlanıyor..." yazıyordu; veri hiç
     // gelmediğinde de dönen bir animasyon gösterip kullanıcıyı sonsuza kadar
@@ -629,6 +773,10 @@ function SpecializedDashboardView({
 
   const { rootCause, sales, financial, hr, inventory, operations, feedback } = analysis;
   const hasDomainAnalysis = Boolean(sales || financial || hr || inventory || operations || feedback);
+  const statementSummary = financial?.statementSummary ?? null;
+  const statementMode = Boolean(statementSummary && !['invoice_or_revenue', 'generic_financial'].includes(statementSummary.kind));
+  const openItemMode = Boolean(financial?.openItemAging && financial.revenueBasis === 'unknown');
+  const financialDetailMode = statementMode || openItemMode;
 
   // Tür tanınmadıysa (generic_tabular) ve kök neden de çıkarılamadıysa ekran
   // bomboş kalıyordu. Kullanıcıya sebebini ve ne yapabileceğini söylüyoruz.
@@ -704,40 +852,280 @@ function SpecializedDashboardView({
       {/* 2. Financial Specialized Domain */}
       {financial && (
         <section className="space-y-6">
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          {statementSummary && statementMode && (
+            <div className="space-y-4 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-5 shadow-sm dark:border-indigo-800 dark:bg-indigo-950/20">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-base font-bold text-indigo-950 dark:text-indigo-100">{statementSummary.label}</h4>
+                  <p className="mt-1 text-xs text-indigo-800/75 dark:text-indigo-200/70">
+                    {statementSummary.rowsAnalyzed.toLocaleString('tr-TR')} satır tablo türüne özel kurallarla analiz edildi
+                    {statementSummary.period ? ` · Dönem: ${statementSummary.period}` : ''}.
+                  </p>
+                </div>
+                <span className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">
+                  Satış verisi olarak yorumlanmadı
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                {statementSummary.metrics.map((item) => {
+                  const value = item.value === null
+                    ? DASH
+                    : item.format === 'currency'
+                      ? moneyIn(item.value, financial.reportingCurrency)
+                      : item.format === 'percent'
+                        ? percent(item.value)
+                        : item.value.toLocaleString('tr-TR');
+                  return (
+                    <MetricCard
+                      key={item.key}
+                      label={item.label}
+                      value={value}
+                      hint={item.sourceColumn ? `Kaynak kolon: ${item.sourceColumn}` : undefined}
+                    />
+                  );
+                })}
+              </div>
+              {statementSummary.balanceCheck && (
+                <div className={cn(
+                  'rounded-xl border p-4 text-sm',
+                  statementSummary.balanceCheck.balanced
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-200'
+                    : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-200'
+                )}>
+                  <p className="font-bold">
+                    {statementSummary.balanceCheck.balanced ? 'Denklik sağlandı' : 'Denklik farkı bulundu'}
+                  </p>
+                  <p className="mt-1 text-xs">
+                    {statementSummary.balanceCheck.leftLabel} ile {statementSummary.balanceCheck.rightLabel} arasındaki fark:{' '}
+                    <strong>{moneyIn(statementSummary.balanceCheck.difference, financial.reportingCurrency)}</strong>
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+          {financial.openItemAging && (() => {
+            const aging = financial.openItemAging;
+            const agingCurrency = aging.reportingCurrency;
+            const directionLabel = aging.direction === 'receivable' ? 'Müşteri Alacakları'
+              : aging.direction === 'payable' ? 'Tedarikçi Borçları'
+                : aging.direction === 'mixed' ? 'Karışık Cari Açık Kalemler' : 'Cari Açık Kalemler';
+            return (
+              <div className="space-y-5 rounded-2xl border border-sky-200 bg-sky-50/40 p-5 shadow-sm dark:border-sky-900 dark:bg-sky-950/20">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h4 className="text-base font-bold text-sky-950 dark:text-sky-100">{directionLabel} Yaşlandırması</h4>
+                    <p className="mt-1 text-xs text-sky-800/75 dark:text-sky-200/70">
+                      Kesim: {aging.asOfDate} · {aging.rowsAnalyzed.toLocaleString('tr-TR')} açık kalem · Vade kapsamı %{aging.dueDateCoveragePct}
+                    </p>
+                  </div>
+                  <span className="rounded-lg bg-sky-700 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">
+                    {aging.asOfSource === 'file' ? 'Kesim tarihi dosyadan' : 'Dosyanın son tarihi kullanıldı'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <MetricCard label="Toplam Açık" value={moneyIn(aging.totalOpen, agingCurrency)} />
+                  <MetricCard label="Vadesi Geçmiş" value={moneyIn(aging.overdueOpen, agingCurrency)} tone="text-rose-600 dark:text-rose-400" />
+                  <MetricCard label="Vadesi Gelmemiş" value={moneyIn(aging.notDueOpen, agingCurrency)} tone="text-emerald-600 dark:text-emerald-400" />
+                  <MetricCard
+                    label="Belge Mutabakatı"
+                    value={aging.reconciliation.balanced === null ? DASH : aging.reconciliation.balanced ? 'Dengeli' : moneyIn(aging.reconciliation.difference, agingCurrency)}
+                    tone={aging.reconciliation.balanced ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}
+                    hint="Belge toplamı - kapanan tutar - açık tutar"
+                  />
+                </div>
+                {aging.buckets.length > 0 && (
+                  <div>
+                    <h5 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">Vade Kovaları</h5>
+                    <div className="grid grid-cols-2 gap-2 md:grid-cols-3 lg:grid-cols-6">
+                      {aging.buckets.map((bucket) => (
+                        <div key={bucket.key} className="rounded-xl border border-white bg-white/90 p-3 shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
+                          <p className="text-[10px] font-semibold uppercase text-slate-500">{bucket.label}</p>
+                          <p className="mt-1 text-sm font-bold text-slate-900 dark:text-white">{moneyIn(bucket.amount, agingCurrency)}</p>
+                          <p className="mt-0.5 text-[10px] text-slate-400">{bucket.documentCount} belge</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {aging.topCounterparties.length > 0 && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead><tr className="border-b border-sky-200 text-slate-500 dark:border-sky-900 dark:text-slate-400">
+                        <th className="pb-2 font-semibold">Cari</th><th className="pb-2 font-semibold">Açık</th>
+                        <th className="pb-2 font-semibold">Gecikmiş</th><th className="pb-2 font-semibold">Belge</th><th className="pb-2 font-semibold">En Eski Gecikme</th>
+                      </tr></thead>
+                      <tbody className="divide-y divide-sky-100 dark:divide-sky-900/50">
+                        {aging.topCounterparties.map((party) => (
+                          <tr key={party.counterparty}>
+                            <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{party.counterparty}</td>
+                            <td className="py-2.5">{moneyIn(party.openAmount, agingCurrency)}</td>
+                            <td className="py-2.5 text-rose-600 dark:text-rose-400">{moneyIn(party.overdueAmount, agingCurrency)}</td>
+                            <td className="py-2.5">{party.documentCount}</td>
+                            <td className="py-2.5">{party.oldestOverdueDays === null ? DASH : `${party.oldestOverdueDays} gün`}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+          {/* Karışık para birimi: toplamlar gösterilemez. Sebebi kartların
+              üstünde açıkça yazar; "—" gören kullanıcı neden olduğunu
+              aramak zorunda kalmasın. */}
+          {/* Ciro/gider ayrımı şablon varsayımına dayanıyorsa bunu söylemek
+              zorundayız: dosya bir alış listesiyse ekrandaki "gelir" aslında
+              maliyettir ve kâr hesabı tersine döner. */}
+          {(financial.documentTypeCertainty === 'assumed' || financial.documentTypeCertainty === 'partial') && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
+              <p className="font-bold">
+                {financial.documentTypeCertainty === 'assumed'
+                  ? 'Belge türü veriden okunmadı'
+                  : 'Belgelerin bir kısmında tür veriden okunmadı'}
+              </p>
+              <p className="mt-1 leading-5">
+                Aktarım sırasında seçilen şablonun varsayılanı kullanıldı. Bu dosya bir <strong>alış/gider</strong> listesiyse
+                buradaki tutarlar gelir değil maliyettir ve kâr hesabı tersine döner. Kaynak dosyaya belge türü kolonu ekleyin
+                ya da Muhasebe Aktar ekranından türü elle seçin.
+              </p>
+            </div>
+          )}
+          {financial.currencies.length > 1 && financial.reportingCurrency === null && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
+              <p className="font-bold">Farklı para birimleri bir arada</p>
+              <p className="mt-1 leading-5">
+                Bu dosyada <strong>{financial.currencies.join(', ')}</strong> birimleri birlikte bulunuyor ve kur bilgisi yok.
+                Farklı para birimlerindeki tutarlar toplanamayacağı için ciro, maliyet, kâr ve nakit akışı hesaplanmadı.
+                Dosyaya bir <strong>kur</strong> kolonu ekleyin ya da her para birimini ayrı dosya olarak yükleyin.
+              </p>
+            </div>
+          )}
+          {financial.reportingCurrency && financial.currencies.length > 1 && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+              Tutarlar dosyadaki kur kolonuyla <strong>{financial.reportingCurrency}</strong> birimine çevrildi
+              ({financial.currencies.join(', ')}).
+            </div>
+          )}
+          {!financialDetailMode && (financial.costDataStatus === 'partial' || financial.costDataStatus === 'missing') && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <p className="max-w-3xl">
+                  <strong>Maliyet verisi eksik.</strong>{' '}
+                  {financial.costDataStatus === 'partial'
+                    ? `Satırların yalnızca %${financial.costCoveragePct}'inde maliyet dolu.`
+                    : 'Bu veri setinde maliyet bilgisi yok.'}{' '}
+                  Boş hücreler sıfır sayılsaydı marj olduğundan yüksek çıkardı; bu yüzden brüt kâr,
+                  marj, başabaş noktası ve aylık net akış hesaplanmadı. Maliyetleri buradan
+                  girebilirsiniz — sistem sizin adınıza maliyet tahmin etmez.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setIsCostPanelOpen((open) => !open)}
+                  className="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                >
+                  {isCostPanelOpen ? 'Paneli kapat' : 'Eksik maliyetleri tamamla'}
+                </button>
+              </div>
+            </div>
+          )}
+          {!financialDetailMode && isCostPanelOpen && (
+            <CostEntryPanel
+              currency={financial.reportingCurrency}
+              onSaved={() => onDataChanged?.()}
+              onClose={() => setIsCostPanelOpen(false)}
+            />
+          )}
+          {/* Elle girilen maliyet, sonucun kaynağını değiştirir; kullanıcı kendi
+              girdiği sayıyı dosyadan ölçülmüş bir maliyet sanmamalı. */}
+          {!financialDetailMode && financial.manualCostRows > 0 && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-200">
+              <strong>{financial.manualCostRows}</strong> satırın maliyeti dosyadan değil, sizin
+              girdiğiniz değerlerden hesaplandı
+              {financial.costSource === 'file_and_manual' ? ' (kalanı dosyadan okundu).' : '.'}{' '}
+              Marj ve kâr, bu girdilerin doğruluğu kadar doğrudur.
+            </div>
+          )}
+          {financial.reportingCurrency === null && financial.currencies.length === 0 && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+              Dosyada para birimi kolonu yok. Tutarlar birimsiz gösteriliyor; hangi para biriminde
+              olduklarını yalnızca siz bilirsiniz.
+            </div>
+          )}
+          {!financialDetailMode && financial.transactionSummary && (
+            <div className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-800 dark:bg-indigo-950/25">
+              <div>
+                <h4 className="text-sm font-bold text-indigo-950 dark:text-indigo-100">Finansal hareket özeti</h4>
+                <p className="mt-1 text-xs leading-5 text-indigo-800/80 dark:text-indigo-200/70">
+                  Hareket tutarı ciro kabul edilmedi. Giriş/çıkış yalnızca işlem türü veya negatif tutar açıkça kanıtladığında hesaplandı.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+                <MetricCard label="İşlem" value={financial.transactionSummary.transactionCount.toLocaleString('tr-TR')} />
+                <MetricCard label="İşlenen Toplam" value={moneyIn(financial.transactionSummary.totalProcessedAmount, financial.reportingCurrency)} />
+                <MetricCard label="Bilinen Giriş" value={moneyIn(financial.transactionSummary.inflowAmount, financial.reportingCurrency)} />
+                <MetricCard label="Bilinen Çıkış" value={moneyIn(financial.transactionSummary.outflowAmount, financial.reportingCurrency)} />
+                <MetricCard
+                  label="Net Hareket"
+                  value={moneyIn(financial.transactionSummary.netFlow, financial.reportingCurrency)}
+                  hint={`İşlem yönü kapsamı %${financial.transactionSummary.directionCoveragePct}. Net için %100 gerekir.`}
+                />
+              </div>
+              {financial.transactionSummary.byType.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {financial.transactionSummary.byType.map((item) => (
+                    <span key={item.transactionType} className="rounded-lg bg-white px-2.5 py-1 text-[11px] text-slate-600 shadow-sm dark:bg-slate-900 dark:text-slate-300">
+                      <strong>{item.transactionType}</strong>: {item.count} işlem
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {!financialDetailMode && <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
             <MetricCard
               label={financial.revenueBasis === 'gross_of_tax' ? 'Toplam Gelir (KDV dahil)' : 'Toplam Gelir / Matrah'}
-              value={money(financial.totalRevenue)}
-              hint="Ciro/matrah kolonu bulunamadı."
+              value={moneyIn(financial.totalRevenue, financial.reportingCurrency)}
+              hint={financial.currencies.length > 1
+                ? 'Farklı para birimleri toplanamadı (yukarıya bakın).'
+                : 'Ciro/matrah kolonu bulunamadı.'}
             />
             <MetricCard
               label="Toplam Maliyet / Gider"
-              value={money(financial.totalCost)}
-              hint="Bu dosyada maliyet/gider kolonu yok."
+              value={moneyIn(financial.totalCost, financial.reportingCurrency)}
+              hint={financial.currencies.length > 1
+                ? 'Farklı para birimleri toplanamadı (yukarıya bakın).'
+                : financial.costDataStatus === 'partial'
+                  ? `Maliyet satırların yalnızca %${financial.costCoveragePct}'inde dolu; eksik veriyle toplam gösterilmez.`
+                  : 'Bu dosyada maliyet/gider kolonu yok.'}
             />
             <MetricCard
               label="Brüt Kâr"
-              value={money(financial.grossProfit)}
+              value={moneyIn(financial.grossProfit, financial.reportingCurrency)}
               tone={(financial.grossProfit ?? 0) >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}
-              hint="Maliyet bilinmeden kâr hesaplanamaz."
+              hint={financial.costDataStatus === 'partial'
+                ? 'Maliyet kısmen eksik olduğu için kâr hesaplanmadı.'
+                : 'Maliyet bilinmeden kâr hesaplanamaz.'}
             />
             <MetricCard
               label="Brüt Kâr Marjı"
               value={percent(financial.grossMarginPct)}
               tone="text-indigo-600 dark:text-indigo-400"
-              hint="Maliyet bilinmeden marj hesaplanamaz."
+              hint={financial.costDataStatus === 'partial'
+                ? 'Maliyet kısmen eksik olduğu için marj hesaplanmadı.'
+                : 'Maliyet bilinmeden marj hesaplanamaz.'}
             />
             <MetricCard
               label="Toplam KDV / Vergi"
-              value={money(financial.totalTaxKdv)}
+              value={moneyIn(financial.totalTaxKdv, financial.reportingCurrency)}
               hint="KDV kolonu bulunamadı."
             />
-          </div>
+          </div>}
 
           {/* Sonucun neye dayandığı ve nelerin eksik olduğu görünür olmalı. */}
           <EngineAuditStrip {...financial} />
 
-          {financial.monthlyCashFlow.length > 0 && (
+          {!financialDetailMode && financial.monthlyCashFlow.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
               <div className="flex items-center justify-between mb-4">
                 <div>
@@ -763,10 +1151,10 @@ function SpecializedDashboardView({
                     {financial.monthlyCashFlow.map((flow) => (
                       <tr key={flow.month}>
                         <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{flow.month}</td>
-                        <td className="py-2.5 text-emerald-600 dark:text-emerald-400">₺{flow.inflow.toLocaleString('tr-TR')}</td>
-                        <td className="py-2.5 text-rose-600 dark:text-rose-400">₺{flow.outflow.toLocaleString('tr-TR')}</td>
-                        <td className={cn("py-2.5 font-bold", flow.net >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400")}>
-                          ₺{flow.net.toLocaleString('tr-TR')}
+                        <td className="py-2.5 text-emerald-600 dark:text-emerald-400">{moneyIn(flow.inflow, financial.reportingCurrency)}</td>
+                        <td className="py-2.5 text-rose-600 dark:text-rose-400">{moneyIn(flow.outflow, financial.reportingCurrency)}</td>
+                        <td className={cn("py-2.5 font-bold", (flow.net ?? 0) >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400")}>
+                          {moneyIn(flow.net, financial.reportingCurrency)}
                         </td>
                       </tr>
                     ))}
@@ -783,18 +1171,170 @@ function SpecializedDashboardView({
         <section className="space-y-6">
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam Satış Hacmi</p>
-              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{money(sales.totalSales)}</p>
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                {sales.commerceSummary.netSales !== null ? 'Net Ürün Satışı' : 'Ölçülen Satış Tutarı'}
+              </p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{moneyIn(sales.totalSales, sales.commerceSummary.reportingCurrency)}</p>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">İşlem / Sipariş Sayısı</p>
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Benzersiz Sipariş Sayısı</p>
               <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{sales.totalOrders.toLocaleString('tr-TR')}</p>
+              <p className="mt-1 text-[10px] text-slate-400">{sales.commerceSummary.lineItemCount.toLocaleString('tr-TR')} ürün/hareket satırı</p>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
               <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Ortalama Sepet Tutarı (AOV)</p>
-              <p className="mt-2 text-2xl font-bold text-indigo-600 dark:text-indigo-400">{money(sales.averageOrderValue)}</p>
+              <p className="mt-2 text-2xl font-bold text-indigo-600 dark:text-indigo-400">{moneyIn(sales.averageOrderValue, sales.commerceSummary.reportingCurrency)}</p>
+              <p className="mt-1 text-[10px] text-slate-400">Satış tutarı ÷ benzersiz sipariş</p>
             </div>
           </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-slate-50/60 p-5 dark:border-slate-800 dark:bg-slate-900/30">
+            <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">E-ticaret Sipariş Ekonomisi</h4>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Brüt satış, indirim, iade, vergi, kargo ve ürün maliyeti birbirine karıştırılmadan gösterilir.
+                </p>
+              </div>
+              <span className="rounded-lg bg-slate-200 px-2.5 py-1 text-[10px] font-bold uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                Hesap temeli: {sales.commerceSummary.salesBasis.replaceAll('_', ' ')}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <MetricCard label="Brüt Ürün Satışı" value={moneyIn(sales.commerceSummary.grossSales, sales.commerceSummary.reportingCurrency)} hint="Birim fiyat × net miktar veya açık brüt satış kolonu gerekir." />
+              <MetricCard label="İndirimler" value={moneyIn(sales.commerceSummary.discounts, sales.commerceSummary.reportingCurrency)} hint="İndirim kolonu bulunamadı." />
+              <MetricCard label="İadeler" value={moneyIn(sales.commerceSummary.returns, sales.commerceSummary.reportingCurrency)} hint="İade/refund tutarı kolonu bulunamadı." />
+              <MetricCard label="Net Ürün Satışı" value={moneyIn(sales.commerceSummary.netSales, sales.commerceSummary.reportingCurrency)} hint="Brüt satış ve düzeltme kolonları birlikte gerekir." />
+              <MetricCard label="Kargo Geliri" value={moneyIn(sales.commerceSummary.shipping, sales.commerceSummary.reportingCurrency)} hint="Kargo tutarı kolonu bulunamadı." />
+              <MetricCard label="Vergi / KDV" value={moneyIn(sales.commerceSummary.tax, sales.commerceSummary.reportingCurrency)} hint="Vergi tutarı kolonu bulunamadı." />
+              <MetricCard label="Satılan Ürün Adedi" value={count(sales.commerceSummary.unitsSold)} hint="Miktar/adet kolonu bulunamadı." />
+              <MetricCard label="Ürün Maliyeti (COGS)" value={moneyIn(sales.commerceSummary.costOfGoodsSold, sales.commerceSummary.reportingCurrency)} hint={`Maliyet kapsamı %${sales.commerceSummary.costCoveragePct}. Tam kapsam olmadan toplam gösterilmez.`} />
+              <MetricCard label="Brüt Kâr" value={moneyIn(sales.commerceSummary.grossProfit, sales.commerceSummary.reportingCurrency)} hint="Net satış ve tam maliyet kapsamı gerekir." />
+              <MetricCard label="Brüt Marj" value={percent(sales.commerceSummary.grossMarginPct)} hint="Net satış ve tam maliyet kapsamı gerekir." />
+              <MetricCard label="İptal Sipariş" value={count(sales.commerceSummary.cancelledOrderCount)} hint="Sipariş durumu kolonu bulunamadı." />
+              <MetricCard label="İadeli Sipariş Oranı" value={percent(sales.commerceSummary.returnOrderRatePct)} hint="Sipariş durumu kolonu bulunamadı." />
+            </div>
+            {sales.commerceSummary.statusBreakdown.length > 0 && (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {sales.commerceSummary.statusBreakdown.map((item) => (
+                  <span key={item.status} className="rounded-lg bg-white px-2.5 py-1 text-[11px] text-slate-600 shadow-sm dark:bg-slate-900 dark:text-slate-300">
+                    <strong>{item.status}</strong>: {item.orderCount} sipariş
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {sales.marketplaceSettlement && (
+            <div className="space-y-4 rounded-2xl border border-violet-200 bg-violet-50/50 p-5 shadow-sm dark:border-violet-900 dark:bg-violet-950/20">
+              <div>
+                <h4 className="text-sm font-bold text-violet-950 dark:text-violet-100">Pazaryeri Hakedişi ve Katkı Kârı</h4>
+                <p className="mt-1 text-xs leading-5 text-violet-800/75 dark:text-violet-200/70">
+                  Kesintiler sipariş kimliğine göre bir kez sayılır. Katkı kârı yalnızca dosyada bulunan komisyon, ödeme, kargo, reklam ve hizmet maliyetlerini içerir.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+                <MetricCard label="Komisyon" value={moneyIn(sales.marketplaceSettlement.commission, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Ödeme Komisyonu" value={moneyIn(sales.marketplaceSettlement.paymentFee, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Kargo Maliyeti" value={moneyIn(sales.marketplaceSettlement.shippingCost, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Reklam Maliyeti" value={moneyIn(sales.marketplaceSettlement.advertisingCost, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Diğer Kesintiler" value={moneyIn(
+                  sales.marketplaceSettlement.serviceFee === null && sales.marketplaceSettlement.otherDeductions === null
+                    ? null
+                    : (sales.marketplaceSettlement.serviceFee ?? 0) + (sales.marketplaceSettlement.otherDeductions ?? 0),
+                  sales.commerceSummary.reportingCurrency
+                )} />
+                <MetricCard label="Toplam Değişken Maliyet" value={moneyIn(sales.marketplaceSettlement.totalVariableCosts, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Beklenen Hakediş" value={moneyIn(sales.marketplaceSettlement.expectedSettlement, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Gerçek Hakediş" value={moneyIn(sales.marketplaceSettlement.actualSettlement, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard
+                  label="Hakediş Farkı"
+                  value={moneyIn(sales.marketplaceSettlement.settlementDifference, sales.commerceSummary.reportingCurrency)}
+                  tone={Math.abs(sales.marketplaceSettlement.settlementDifference ?? 0) < 0.01 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}
+                />
+                <MetricCard label="Katkı Kârı / Marjı" value={`${moneyIn(sales.marketplaceSettlement.contributionProfit, sales.commerceSummary.reportingCurrency)} · ${percent(sales.marketplaceSettlement.contributionMarginPct)}`} />
+              </div>
+            </div>
+          )}
+
+          {sales.paymentReconciliation && (
+            <div className={cn(
+              'space-y-4 rounded-2xl border p-5 shadow-sm',
+              sales.paymentReconciliation.matched === true
+                ? 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-900 dark:bg-emerald-950/20'
+                : sales.paymentReconciliation.matched === false
+                  ? 'border-amber-200 bg-amber-50/60 dark:border-amber-900 dark:bg-amber-950/20'
+                  : 'border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900/40'
+            )}>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">Sipariş–Ödeme ve Return–Refund Mutabakatı</h4>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">Satış/iade kaydı ile gerçekten başarılı para hareketi ayrı karşılaştırılır.</p>
+                </div>
+                <span className={cn('rounded-lg px-2.5 py-1 text-[10px] font-bold uppercase text-white', sales.paymentReconciliation.matched ? 'bg-emerald-600' : 'bg-amber-600')}>
+                  {sales.paymentReconciliation.matched === null ? 'Eksik veri' : sales.paymentReconciliation.matched ? 'Mutabık' : 'Fark bulundu'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <MetricCard label="Beklenen Sipariş Toplamı" value={moneyIn(sales.paymentReconciliation.expectedOrderTotal, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Başarılı Tahsilat" value={moneyIn(sales.paymentReconciliation.capturedPayments, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Sipariş–Ödeme Farkı" value={moneyIn(sales.paymentReconciliation.orderPaymentDifference, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Beyan Edilen İade" value={moneyIn(sales.paymentReconciliation.declaredReturns, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Başarılı Refund" value={moneyIn(sales.paymentReconciliation.successfulRefunds, sales.commerceSummary.reportingCurrency)} />
+                <MetricCard label="Return–Refund Farkı" value={moneyIn(sales.paymentReconciliation.returnRefundDifference, sales.commerceSummary.reportingCurrency)} />
+              </div>
+              {sales.paymentReconciliation.warnings.length > 0 && (
+                <div className="space-y-1 text-[11px] leading-4 text-slate-600 dark:text-slate-300">
+                  {sales.paymentReconciliation.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+                </div>
+              )}
+            </div>
+          )}
+
+          {sales.profitability && (sales.profitability.byProduct.length > 0 || sales.profitability.byChannel.length > 0 || sales.profitability.byReturnReason.length > 0) && (
+            <div className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">Ürün / Varyant / Kanal Katkı Kârlılığı</h4>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">İzlenebilir maliyet dağıtım kapsamı %{sales.profitability.allocationCoveragePct}. Sipariş düzeyi gider ürünlere otomatik dağıtılmaz.</p>
+              </div>
+              {sales.profitability.byProduct.length > 0 && (
+                <div className="overflow-x-auto">
+                  <h5 className="mb-2 text-xs font-bold uppercase text-slate-500">Ürün / Varyant</h5>
+                  <table className="w-full text-left text-xs">
+                    <thead><tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <th className="pb-2">Ürün</th><th className="pb-2">Net Satış</th><th className="pb-2">İade</th><th className="pb-2">COGS</th><th className="pb-2">Değişken Maliyet</th><th className="pb-2">Katkı Kârı</th><th className="pb-2">Marj</th>
+                    </tr></thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{sales.profitability.byProduct.map((item) => (
+                      <tr key={item.product}><td className="py-2.5 font-bold">{item.product}</td><td>{moneyIn(item.netSales, sales.commerceSummary.reportingCurrency)}</td><td>{moneyIn(item.returns, sales.commerceSummary.reportingCurrency)}</td><td>{moneyIn(item.cogs, sales.commerceSummary.reportingCurrency)}</td><td>{moneyIn(item.variableCosts, sales.commerceSummary.reportingCurrency)}</td><td className="font-bold">{moneyIn(item.contributionProfit, sales.commerceSummary.reportingCurrency)}</td><td>{percent(item.contributionMarginPct)}</td></tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              )}
+              {sales.profitability.byChannel.length > 0 && (
+                <div className="overflow-x-auto">
+                  <h5 className="mb-2 text-xs font-bold uppercase text-slate-500">Satış Kanalı</h5>
+                  <table className="w-full text-left text-xs">
+                    <thead><tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400"><th className="pb-2">Kanal</th><th className="pb-2">Net Satış</th><th className="pb-2">COGS</th><th className="pb-2">Değişken Maliyet</th><th className="pb-2">Katkı Kârı</th><th className="pb-2">Marj</th></tr></thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{sales.profitability.byChannel.map((item) => (
+                      <tr key={item.channel}><td className="py-2.5 font-bold">{item.channel}</td><td>{moneyIn(item.netSales, sales.commerceSummary.reportingCurrency)}</td><td>{moneyIn(item.cogs, sales.commerceSummary.reportingCurrency)}</td><td>{moneyIn(item.variableCosts, sales.commerceSummary.reportingCurrency)}</td><td className="font-bold">{moneyIn(item.contributionProfit, sales.commerceSummary.reportingCurrency)}</td><td>{percent(item.contributionMarginPct)}</td></tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              )}
+              {sales.profitability.byReturnReason.length > 0 && (
+                <div className="overflow-x-auto">
+                  <h5 className="mb-2 text-xs font-bold uppercase text-slate-500">İade Nedenleri</h5>
+                  <table className="w-full text-left text-xs">
+                    <thead><tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400"><th className="pb-2">Neden</th><th className="pb-2">İade Tutarı</th><th className="pb-2">İade Adedi</th><th className="pb-2">Kayıt</th></tr></thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{sales.profitability.byReturnReason.map((item) => (
+                      <tr key={item.reason}><td className="py-2.5 font-bold">{item.reason}</td><td>{moneyIn(item.returnAmount, sales.commerceSummary.reportingCurrency)}</td><td>{item.returnedUnits === null ? DASH : item.returnedUnits.toLocaleString('tr-TR')}</td><td>{item.lineCount}</td></tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              )}
+              {sales.profitability.warnings.length > 0 && <div className="space-y-1 text-[11px] text-amber-700 dark:text-amber-300">{sales.profitability.warnings.map((warning) => <p key={warning}>{warning}</p>)}</div>}
+            </div>
+          )}
 
           {sales.rfmSegments.length > 0 && (
             <div>
@@ -806,7 +1346,7 @@ function SpecializedDashboardView({
                       {seg.segment}
                     </span>
                     <p className="mt-2 text-xl font-bold text-slate-900 dark:text-white">{seg.count} Müşteri</p>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">%{seg.percentage} Pay · ₺{seg.totalRevenue.toLocaleString('tr-TR')}</p>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">%{seg.percentage} Pay · {moneyIn(seg.totalRevenue, sales.commerceSummary.reportingCurrency)}</p>
                   </div>
                 ))}
               </div>
@@ -831,7 +1371,7 @@ function SpecializedDashboardView({
                     {sales.topProductsPareto.map((prod, idx) => (
                       <tr key={idx}>
                         <td className="py-2.5 font-bold text-slate-800 dark:text-slate-200">{prod.product}</td>
-                        <td className="py-2.5 font-semibold text-slate-900 dark:text-white">₺{prod.revenue.toLocaleString('tr-TR')}</td>
+                        <td className="py-2.5 font-semibold text-slate-900 dark:text-white">{moneyIn(prod.revenue, sales.commerceSummary.reportingCurrency)}</td>
                         <td className="py-2.5 text-slate-600 dark:text-slate-300">%{prod.sharePct}</td>
                         <td className="py-2.5 text-slate-500 dark:text-slate-400">%{prod.cumulativeSharePct}</td>
                         <td className="py-2.5">
@@ -989,7 +1529,7 @@ function SpecializedDashboardView({
       {/* 6. Operations Specialized Domain */}
       {operations && (
         <section className="space-y-6">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
               <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Toplam İşlem / Vardiya</p>
               <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{operations.totalOperations}</p>
@@ -1009,7 +1549,34 @@ function SpecializedDashboardView({
                 <p className="mt-1 text-[10px] leading-snug text-slate-400 dark:text-slate-500">Planlanan süre kolonu yok.</p>
               )}
             </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Arızalı Kayıt</p>
+              <p className={cn('mt-2 text-2xl font-bold', operations.failureCount == null ? 'text-slate-400 dark:text-slate-600' : 'text-rose-600 dark:text-rose-400')}>
+                {count(operations.failureCount ?? null)}
+              </p>
+              {operations.failureCount == null && <p className="mt-1 text-[10px] text-slate-400">Arıza bayrağı yok.</p>}
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Arıza Oranı</p>
+              <p className={cn('mt-2 text-2xl font-bold', operations.failureRatePct == null ? 'text-slate-400 dark:text-slate-600' : 'text-amber-600 dark:text-amber-400')}>
+                {percent(operations.failureRatePct ?? null)}
+              </p>
+            </div>
           </div>
+
+          {(operations.failureBreakdown ?? []).length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#151E2E]">
+              <h4 className="mb-3 text-sm font-bold text-slate-900 dark:text-white">Arıza Türleri</h4>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {(operations.failureBreakdown ?? []).map((failure) => (
+                  <div key={failure.failureType} className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-xs dark:bg-slate-900/60">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">{failure.failureType}</span>
+                    <span className="text-slate-500 dark:text-slate-400">{failure.count} · %{failure.ratePct}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <EngineAuditStrip {...operations} />
         </section>
@@ -1066,6 +1633,18 @@ export default function Dashboard() {
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [isEditMode, setIsEditMode] = useState(false);
   const [hiddenWidgetIds, setHiddenWidgetIds] = useState<string[]>([]);
+  const semanticType = dashboard.intelligence?.classification.primaryType;
+  const semanticTemplate = semanticType && semanticType !== 'generic_tabular'
+    ? ({
+        financial: { label: 'Finansal / Muhasebe Analitiği', reason: 'Fatura, vergi veya finansal hareket yapısı tanındı.' },
+        sales: { label: 'Satış Analitiği', reason: 'Sipariş, ürün ve satış metrikleri tanındı.' },
+        hr: { label: 'İnsan Kaynakları Analitiği', reason: 'Personel ve organizasyon alanları tanındı.' },
+        inventory: { label: 'Stok / Envanter Analitiği', reason: 'Stok ve depo alanları tanındı.' },
+        operations: { label: 'Operasyon Analitiği', reason: 'Üretim, bakım veya lojistik alanları tanındı.' },
+        customer_feedback: { label: 'Müşteri Geri Bildirim Analitiği', reason: 'Yorum, puan veya şikâyet alanları tanındı.' }
+      } as Record<string, { label: string; reason: string }>)[semanticType]
+    : null;
+  const displayedTemplate = semanticTemplate ?? dashboard.template;
 
   useEffect(() => {
     if (dashboard.widgets && dashboard.widgets.length > 0) {
@@ -1226,10 +1805,10 @@ export default function Dashboard() {
                 Veri kaynağı: <span className="font-semibold">{dashboard.datasetFilename}</span>
               </p>
             )}
-            {dashboard.template && (
+            {displayedTemplate && (
               <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300">{dashboard.template.label}</span>
-                <span className="text-xs text-slate-400">{dashboard.template.reason}</span>
+                <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300">{displayedTemplate.label}</span>
+                <span className="text-xs text-slate-400">{displayedTemplate.reason}</span>
               </div>
             )}
           </div>
@@ -1347,6 +1926,9 @@ export default function Dashboard() {
         </div>
       )}
 
+      {subTab === 'overview' && !isDashboardLoading && hasDataset && <CapabilityNotice dashboard={dashboard} />}
+      {subTab === 'overview' && !isDashboardLoading && hasDataset && <ResultsConfigOutline dashboard={dashboard} />}
+
       {/* Loading Skeleton */}
       {isDashboardLoading && (
         <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
@@ -1431,6 +2013,7 @@ export default function Dashboard() {
               analysis={dashboard.specializedAnalysis}
               isDark={isDark}
               isLoading={isDashboardLoading}
+              onDataChanged={loadDashboard}
             />
           </ErrorBoundary>
         ) : dashboard.widgets.length === 0 ? (
@@ -1499,6 +2082,25 @@ export default function Dashboard() {
                     {widget.title}
                   </label>
                 ))}
+              </div>
+            )}
+            {/* Karışık para birimi: toplamların neden boş olduğunu, kullanıcı
+                aramak zorunda kalmadan burada söylüyoruz. Bu uyarı veri türüne
+                bağlı değildir; finansal bölüm açılmasa da görünür. */}
+            {dashboard.currency && dashboard.currency.currencies.length > 1 && dashboard.currency.reportingCurrency === null && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
+                <p className="font-bold">Farklı para birimleri bir arada</p>
+                <p className="mt-1 leading-5">
+                  Verinizde <strong>{dashboard.currency.currencies.join(', ')}</strong> birimleri birlikte bulunuyor ve kur bilgisi yok.
+                  Farklı para birimlerindeki tutarlar toplanamayacağı için toplam değer, maliyet ve kâr hesaplanmadı.
+                  Dosyaya bir <strong>kur</strong> kolonu ekleyin ya da her para birimini ayrı dosya olarak yükleyin.
+                </p>
+              </div>
+            )}
+            {dashboard.currency && dashboard.currency.reportingCurrency && dashboard.currency.currencies.length > 1 && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                Tutarlar dosyadaki kur kolonuyla <strong>{dashboard.currency.reportingCurrency}</strong> birimine çevrildi
+                ({dashboard.currency.currencies.join(', ')}).
               </div>
             )}
             <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">

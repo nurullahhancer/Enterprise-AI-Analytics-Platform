@@ -32,17 +32,56 @@ from __future__ import annotations
 
 import pandas as pd
 
-__all__ = ["parse_dates", "is_date_like_ratio"]
+__all__ = ["parse_dates", "is_date_like_ratio", "infer_dayfirst"]
 
 # Yil onde gelen degerler: 2026-01-05, 2026/1/5, 2026-01-05T10:30:00Z ...
 # ISO 8601'de sira daima yil-ay-gun'dur, bu yuzden gun-onde yorumu yasaktir.
 _ISO_LIKE = r"^\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
 
+# gg.aa.yyyy / aa/gg/yyyy ailesi: ilk iki bilesen belirsizdir.
+_TWO_PART_DATE = r"^\s*(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})"
 
-def parse_dates(values: pd.Series | pd.Index | list) -> pd.Series:
+
+def infer_dayfirst(text: pd.Series, default: bool = True) -> tuple[bool, str]:
+    """Kolonun tamami icin gun-onde mi ay-onde mi oldugunu belirler.
+
+    Tek bir degere bakarak "05.01.2026" cozulemez: 5 Ocak da 1 Mayis da
+    olabilir. Ama **kolonun tamamina** bakarak cozulebilir: bir satirda ilk
+    bilesen 12'yi asiyorsa o bilesen gundur; ikinci bilesen asiyorsa gun
+    ikincidir. Bu, gercek veriyle olculmus bir gerekliliktir — sabit
+    `dayfirst=True` ile aa/gg/yyyy bicimli gercek bir perakende dosyasinda
+    1000 tarihin 373'u yanlis cozulmus, uc aylik veri on iki aya yayilmisti.
+
+    Hicbir satir ayrim yapmiyorsa (tum bilesenler <= 12) karar verilemez;
+    `default` kullanilir. Turkce urunde varsayilan gun-ondedir.
+    """
+    extracted = text.str.extract(_TWO_PART_DATE)
+    if extracted.empty or extracted[0].isna().all():
+        return default, "belirsiz_yok"
+
+    first = pd.to_numeric(extracted[0], errors="coerce")
+    second = pd.to_numeric(extracted[1], errors="coerce")
+
+    first_exceeds = bool((first > 12).any())
+    second_exceeds = bool((second > 12).any())
+
+    if first_exceeds and not second_exceeds:
+        return True, "ilk_bilesen_12_asiyor"
+    if second_exceeds and not first_exceeds:
+        return False, "ikinci_bilesen_12_asiyor"
+    if first_exceeds and second_exceeds:
+        # Iki bilesen de 12'yi asiyor: kolon tutarsiz. Tek bir yorum tum
+        # satirlari dogru cozemez; varsayilana donup kaybi gorunur birakiyoruz.
+        return default, "tutarsiz_kolon"
+    return default, "ayirt_edilemedi"
+
+
+def parse_dates(values: pd.Series | pd.Index | list, *, dayfirst_default: bool = True) -> pd.Series:
     """Karisik bicimli tarih serisini cozer; cozulemeyen deger `NaT` olur.
 
-    ISO benzeri degerler yil-ay-gun, digerleri gun-ay-yil kabul edilir.
+    ISO benzeri degerler daima yil-ay-gun okunur. Geri kalanlarin gun-onde mi
+    ay-onde mi oldugu **kolonun tamamina** bakilarak belirlenir; bkz.
+    `infer_dayfirst`.
     """
     series = values if isinstance(values, pd.Series) else pd.Series(values)
 
@@ -63,8 +102,10 @@ def parse_dates(values: pd.Series | pd.Index | list) -> pd.Series:
         iso_parsed = pd.to_datetime(text[iso_mask], errors="coerce", format="mixed", utc=True)
         parsed.loc[iso_mask] = iso_parsed.dt.tz_localize(None)
     if (~iso_mask).any():
+        rest_text = text[~iso_mask]
+        dayfirst, _reason = infer_dayfirst(rest_text, default=dayfirst_default)
         rest_parsed = pd.to_datetime(
-            text[~iso_mask], errors="coerce", dayfirst=True, format="mixed", utc=True
+            rest_text, errors="coerce", dayfirst=dayfirst, format="mixed", utc=True
         )
         parsed.loc[~iso_mask] = rest_parsed.dt.tz_localize(None)
 

@@ -67,7 +67,7 @@ describe('KABUL — Paraşüt satış faturaları', () => {
   });
 
   it('matrah + KDV = genel toplam kimliği bozulmaz', () => {
-    expect(analysis.totalRevenue + (analysis.totalTaxKdv ?? 0)).toBeCloseTo(PARASUT_BEKLENEN.toplam, 2);
+    expect((analysis.totalRevenue ?? 0) + (analysis.totalTaxKdv ?? 0)).toBeCloseTo(PARASUT_BEKLENEN.toplam, 2);
   });
 
   it('maliyet kolonu olmadığı için kâr uydurulmaz', () => {
@@ -282,5 +282,90 @@ describe('KABUL — 5.000 satırlık dosyada kuruş kayması olmaz', () => {
     expect(mapped.documents).toHaveLength(5_000);
     expect(analysis.totalRevenue).toBeCloseTo(beklenenMatrah / 100, 2);
     expect(analysis.totalTaxKdv).toBeCloseTo(beklenenKdv / 100, 2);
+  });
+});
+
+/**
+ * P0: varsayılan belge türü, kaydedilen veride **varsayım** olarak işaretlenir.
+ *
+ * Ölçüldü: belge türü kolonu olmayan bir dosya şablonun varsayılanıyla
+ * (ör. "satış faturası") aktarıldığında kanonik CSV bunu kesin bilgi gibi
+ * yazıyordu. Uyarı yalnızca önizleme yanıtında kalıyor, kayıt sırasında
+ * kayboluyordu. Dosya aslında bir alış/gider listesiyse ciro sessizce şişer
+ * ve hiçbir aşamada bunu fark edecek bir işaret kalmaz.
+ */
+describe('Belge türü kaynağının kalıcılığı', () => {
+  const TURSUZ = [
+    'Fatura No,Düzenleme Tarihi,Müşteri,Ara Toplam,KDV,Genel Toplam',
+    'F-1,05.01.2026,ABC,"10.000,00","2.000,00","12.000,00"',
+    'F-2,09.01.2026,XYZ,"5.000,00","1.000,00","6.000,00"'
+  ].join('\n');
+
+  const TURLU = [
+    'Belge Türü,Fatura No,Düzenleme Tarihi,Müşteri,Ara Toplam,KDV,Genel Toplam',
+    'Satış,F-1,05.01.2026,ABC,"10.000,00","2.000,00","12.000,00"',
+    'Alış,F-2,09.01.2026,XYZ,"5.000,00","1.000,00","6.000,00"'
+  ].join('\n');
+
+  const parasut = getProfile('parasut_satis_faturalari')!;
+
+  it('şablon varsayımını belgeye yazar', () => {
+    const sonuc = applyMapping(TURSUZ, parasut.fields, {
+      defaultDocumentType: 'sales_invoice',
+      defaultDocumentTypeSource: 'profile_default'
+    });
+    expect(sonuc.documentTypeSource).toBe('profile_default');
+    expect(sonuc.documents.every((belge) => belge.documentTypeSource === 'profile_default')).toBe(true);
+  });
+
+  it('kanonik CSV varsayımı görünür kılar', () => {
+    const sonuc = applyMapping(TURSUZ, parasut.fields, {
+      defaultDocumentType: 'sales_invoice',
+      defaultDocumentTypeSource: 'profile_default'
+    });
+    const csv = toCanonicalCsv(sonuc.documents);
+    const basliklar = csv.split('\n')[0].split(',');
+    expect(basliklar).toContain('belge_turu_kaynagi');
+    const kaynakIndex = basliklar.indexOf('belge_turu_kaynagi');
+    const satirlar = csv.split('\n').slice(1).filter((satir) => satir.trim().length > 0);
+    expect(satirlar).toHaveLength(2);
+    expect(satirlar.every((satir) => satir.split(',')[kaynakIndex] === 'varsayim')).toBe(true);
+  });
+
+  it('kullanıcı türü açıkça seçtiyse varsayım demez', () => {
+    const sonuc = applyMapping(TURSUZ, parasut.fields, {
+      defaultDocumentType: 'purchase_invoice',
+      defaultDocumentTypeSource: 'explicit'
+    });
+    expect(sonuc.documents.every((belge) => belge.documentTypeSource === 'explicit')).toBe(true);
+    expect(toCanonicalCsv(sonuc.documents)).toContain('secim');
+  });
+
+  it('tür kolondan okunduysa kesin bilgidir', () => {
+    const alanlar = { ...parasut.fields, documentType: { column: 'Belge Türü' } };
+    const sonuc = applyMapping(TURLU, alanlar, {
+      defaultDocumentType: 'sales_invoice',
+      defaultDocumentTypeSource: 'profile_default'
+    });
+    expect(sonuc.documentTypeSource).toBe('column');
+    expect(sonuc.documents.map((belge) => belge.documentType)).toEqual(['sales_invoice', 'purchase_invoice']);
+    expect(sonuc.documents.every((belge) => belge.documentTypeSource === 'column')).toBe(true);
+    expect(toCanonicalCsv(sonuc.documents)).toContain('kolon');
+  });
+
+  it('tür kolonu kısmen doluysa satır bazında ayrım yapar', () => {
+    // Bazı satırda tür var, bazısında yok: dolu olanlar kesin, boş olanlar
+    // varsayım. Tek bir dosya etiketi bu ayrımı kaybettirirdi.
+    const karisik = [
+      'Belge Türü,Fatura No,Düzenleme Tarihi,Müşteri,Ara Toplam,KDV,Genel Toplam',
+      'Satış,F-1,05.01.2026,ABC,"10.000,00","2.000,00","12.000,00"',
+      ',F-2,09.01.2026,XYZ,"5.000,00","1.000,00","6.000,00"'
+    ].join('\n');
+    const alanlar = { ...parasut.fields, documentType: { column: 'Belge Türü' } };
+    const sonuc = applyMapping(karisik, alanlar, {
+      defaultDocumentType: 'sales_invoice',
+      defaultDocumentTypeSource: 'profile_default'
+    });
+    expect(sonuc.documents.map((belge) => belge.documentTypeSource)).toEqual(['column', 'profile_default']);
   });
 });

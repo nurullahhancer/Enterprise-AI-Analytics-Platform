@@ -54,6 +54,14 @@ describe('ETL dönüşümü', () => {
     expect(sonuc.filledCells).toBe(1);
   });
 
+  it('tekrar eden gerçek işlem satırlarını kendiliğinden silmez', () => {
+    const csv = ['fatura,urun,adet', '1001,A,2', '1001,A,2', '1002,B,1'].join('\n');
+    const sonuc = transformCsv(csv, ['imputation', 'type_sync', 'dataset_merge']);
+    expect(sonuc.rowCount).toBe(3);
+    expect(sonuc.removedRows).toBe(0);
+    expect(sonuc.csv.match(/1001,A,2/g)).toHaveLength(2);
+  });
+
   it('geçersiz adım listesini reddeder', () => {
     expect(() => transformCsv(INGILIZCE_ONDALIK, [])).toThrow();
     expect(() => transformCsv(INGILIZCE_ONDALIK, ['olmayan_adim'])).toThrow();

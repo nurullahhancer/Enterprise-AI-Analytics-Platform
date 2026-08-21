@@ -150,6 +150,61 @@ export function combineDatasets(datasets: Dataset[], referenceDatasetId?: number
   return combinePreparedDatasets(datasets.map(prepareDataset), referenceDatasetId);
 }
 
+export type AnalysisScopeReason = 'READY' | 'NO_DATASET' | 'ALL_EXCLUDED';
+
+export interface AnalysisScopeState {
+  totalDatasets: number;
+  selectedDatasets: number;
+  reason: AnalysisScopeReason;
+  /** Kullanıcıya gösterilecek, durumu doğru anlatan mesaj. */
+  message: string | null;
+}
+
+/**
+ * Analiz için veri olup olmadığını **sebebiyle birlikte** söyler.
+ *
+ * Ölçüldü: kullanıcı dosyalarını silmeden inceleme dışında bıraktığında
+ * gösterge paneli ve özet ucu "Önce veri yükleyin" diyordu. Kullanıcının
+ * dosyaları duruyordu; yapması gereken şey yüklemek değil, en az bir dosyayı
+ * yeniden kapsama almaktı. Yanlış yönlendirme, çözümü olan bir durumu
+ * çözümsüz gösteriyordu.
+ */
+export async function getAnalysisScopeState(organizationScope: string): Promise<AnalysisScopeState> {
+  const all = await getUserDatasets(organizationScope);
+  const selected = all.filter((dataset) => Number(dataset.include_in_analysis) === 1);
+  if (all.length === 0) {
+    return {
+      totalDatasets: 0,
+      selectedDatasets: 0,
+      reason: 'NO_DATASET',
+      message: 'Henüz veri yüklemediniz. Başlamak için Verilerim ekranından bir CSV, Excel veya JSON dosyası yükleyin.'
+    };
+  }
+  if (selected.length === 0) {
+    return {
+      totalDatasets: all.length,
+      selectedDatasets: 0,
+      reason: 'ALL_EXCLUDED',
+      message: `${all.length.toLocaleString('tr-TR')} dosyanız duruyor ama hiçbiri inceleme kapsamında değil. Verilerim ekranından en az bir dosyayı incelemeye ekleyin.`
+    };
+  }
+  return { totalDatasets: all.length, selectedDatasets: selected.length, reason: 'READY', message: null };
+}
+
+/**
+ * `getCombinedUserDataset` null döndüğünde kullanılacak hata gövdesi.
+ * Sebep ne olursa olsun kod `NO_DATASET` kalır (istemci sözleşmesi bozulmasın),
+ * mesaj ise kullanıcının gerçekten yapması gereken şeyi anlatır.
+ */
+export async function analysisScopeError(organizationScope: string): Promise<{ code: 'NO_DATASET'; message: string; reason: AnalysisScopeReason }> {
+  const state = await getAnalysisScopeState(organizationScope);
+  return {
+    code: 'NO_DATASET',
+    reason: state.reason,
+    message: state.message ?? 'Analiz için uygun veri bulunamadı.'
+  };
+}
+
 export async function getCombinedUserDataset(organizationScope: string): Promise<CombinedDataset | null> {
   const selected = await getUserDatasets(organizationScope, true);
   if (selected.length === 0) return null;

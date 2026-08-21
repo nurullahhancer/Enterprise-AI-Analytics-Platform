@@ -30,7 +30,8 @@ import {
   isConnectorEncryptionConfigured,
   publicConnectorConfig
 } from '../../lib/secrets';
-import { getCombinedUserDataset } from '../datasets/combined';
+import { analysisScopeError, getCombinedUserDataset } from '../datasets/combined';
+import { refreshDatasetIntelligence } from '../intelligence/persist';
 import { transformCsv } from '../etl/transform';
 import { ConnectorSynchronizationError, synchronizeConnector } from '../connectors/sync';
 import { parsePostgresConnectorConfig } from '../connectors/postgres';
@@ -493,8 +494,16 @@ router.post('/etl/run', requireRoles('admin', 'analyst'), async (req: Authentica
     const email = req.user!.email;
     const organizationId = req.organization!.organization_id;
     if (!Array.isArray(operations)) return res.status(400).json({ error: { code: 'BAD_REQUEST', message: 'ETL adımları liste olarak gönderilmelidir.' } });
+    if (req.body?.confirmed !== true) {
+      return res.status(409).json({
+        error: {
+          code: 'ETL_CONFIRMATION_REQUIRED',
+          message: 'ETL yalnızca kullanıcı açıkça onayladığında çalıştırılabilir.'
+        }
+      });
+    }
     const dataset = await getCombinedUserDataset(organizationId);
-    if (!dataset) return res.status(404).json({ error: { code: 'NO_DATASET', message: 'ETL çalıştırmadan önce veri yükleyin.' } });
+    if (!dataset) return res.status(404).json({ error: await analysisScopeError(organizationId) });
 
     const result = transformCsv(dataset.file_content, operations.map(String));
     const operationsStr = result.operations.join(', ');
@@ -511,6 +520,7 @@ router.post('/etl/run', requireRoles('admin', 'analyst'), async (req: Authentica
       email,
       { sourceType: 'etl', disableDatasetIds: dataset.datasetIds }
     );
+    await refreshDatasetIntelligence(organizationId, newId, filename, result.csv);
     await persistSideEffects([
       addAuditLog(organizationId, 'ETL Job Completed', `ETL işi tamamlandı. Yeni temiz veri seti yüklendi: ${filename}`, req.ip, email),
       addNotification(organizationId, 'ETL Pipeline Başarılı', 'Temizlenmiş veri seti analiz kapsamına alındı; kaynak kopyalar çift sayımı önlemek için kapsam dışında bırakıldı.', email)

@@ -148,7 +148,9 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [auditSearch, setAuditSearch] = useState('');
 
-  const [etlOps, setEtlOps] = useState<string[]>(['imputation', 'type_sync']);
+  // ETL veri değiştiren bir işlemdir; kullanıcı seçmeden hiçbir adım hazır
+  // gelmez ve pipeline kendiliğinden çalışmaz.
+  const [etlOps, setEtlOps] = useState<string[]>([]);
   const [isEtlRunning, setIsEtlRunning] = useState(false);
   const [etlMessage, setEtlMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettings>({
@@ -259,7 +261,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
       accounting: newAccounting
     });
     if (!built.ok) {
-      setConnMessage({ type: 'error', text: built.error });
+      setConnMessage({ type: 'error', text: built.error ?? 'Bağlantı yapılandırması geçersiz.' });
       setIsTestingConn(false);
       return;
     }
@@ -430,6 +432,10 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
   // ── ETL Pipeline Trigger ────────────────────────────────────────────────
   const handleRunEtl = async () => {
     if (isViewer) return;
+    const confirmed = window.confirm(
+      'Seçtiğiniz ETL adımlarıyla yeni bir veri seti oluşturulacak. Kaynak dosyalar silinmeyecek, ancak yeni çıktı analiz kapsamına alınacak. Devam edilsin mi?'
+    );
+    if (!confirmed) return;
     setIsEtlRunning(true);
     setEtlMessage(null);
 
@@ -437,7 +443,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
       const res = await apiFetch(getApiUrl('/api/enterprise/etl/run'), {
         method: 'POST',
         headers: { ...jsonHeaders(), ...authHeaders() },
-        body: JSON.stringify({ operations: etlOps })
+        body: JSON.stringify({ operations: etlOps, confirmed: true })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || 'ETL başarısız.');
@@ -1035,7 +1041,7 @@ export default function EnterpriseSuite({ user }: EnterpriseSuiteProps) {
                   Gelişmiş ETL Pipeline Motoru
                 </h3>
                 <p className="text-xs opacity-60 mt-1">
-                  Veri kalitesini iyileştirmek için kolon dönüştürme ve veri temizleme kuralları tanımlayın.
+                  Pipeline otomatik çalışmaz. Yalnızca seçtiğiniz adımlar, açık onayınızdan sonra uygulanır; tekrar eden satırlar kendiliğinden silinmez.
                 </p>
               </div>
 

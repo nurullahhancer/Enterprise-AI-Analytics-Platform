@@ -49,3 +49,47 @@ describe('BIEngine — kanitin yoklugu saglik kaniti degildir', () => {
     expect(sonuc.missingInputs.join(' ')).toMatch(/müşteri kayıp oranı/);
   });
 });
+
+describe('BI motoru: geçersiz girdiye karşı dayanıklılık', () => {
+  it('sıfır kâr marjını "veri yok" saymaz', () => {
+    // Ölçüldü: çağıran taraf `grossMargin ? ... : undefined` yazıyordu ve
+    // JavaScript'te 0 falsy olduğu için **gerçek bir %0 marj** kurala hiç
+    // girmiyordu. En kritik durumda hiçbir uyarı çıkmıyordu.
+    const sonuc = BIEngine.evaluate({ profitMarginPct: 0 });
+    expect(sonuc.riskSignals.some((s) => s.category === 'PROFITABILITY')).toBe(true);
+    expect(sonuc.evaluatedRules).toBeGreaterThan(0);
+  });
+
+  it('negatif marjı (zarar) kritik sayar', () => {
+    const sonuc = BIEngine.evaluate({ profitMarginPct: -0.12 });
+    const sinyal = sonuc.riskSignals.find((s) => s.category === 'PROFITABILITY');
+    expect(sinyal?.severity).toBe('CRITICAL');
+  });
+
+  it('sonlu olmayan değerden kural üretmez', () => {
+    // NaN/Infinity bir ölçüm değildir; kuralı sessizce çalıştırmak
+    // anlamsız bir uyarı üretir.
+    for (const deger of [NaN, Infinity, -Infinity]) {
+      const sonuc = BIEngine.evaluate({ profitMarginPct: deger });
+      expect(sonuc.riskSignals.some((s) => s.category === 'PROFITABILITY')).toBe(false);
+    }
+  });
+
+  it('sonlu olmayan iade/kayıp oranını da yok sayar', () => {
+    const sonuc = BIEngine.evaluate({ returnRatePct: NaN, churnRatePct: Infinity });
+    expect(sonuc.riskSignals).toHaveLength(0);
+    expect(sonuc.overallHealthStatus).toBe('UNKNOWN');
+  });
+
+  it('geçersiz stok kaydını atlar, geçerliyi değerlendirir', () => {
+    const sonuc = BIEngine.evaluate({
+      skuInventory: [
+        { sku: 'A', name: 'Gecersiz', stockDays: NaN, stockQty: 10, dailyVelocity: 2 },
+        { sku: 'B', name: 'Gecerli', stockDays: 3, stockQty: 6, dailyVelocity: 2 }
+      ]
+    });
+    const stokSinyalleri = sonuc.riskSignals.filter((s) => s.category === 'INVENTORY');
+    expect(stokSinyalleri).toHaveLength(1);
+    expect(stokSinyalleri[0].affectedItem).toContain('B');
+  });
+});

@@ -11,6 +11,21 @@ import {
  * Evaluates ML predictions, KPIs, and NLP summaries against strict business rules.
  * Strictly prevents LLM from hallucinating business risks or thresholds.
  */
+/**
+ * Bir ölçüm gerçekten değerlendirilebilir mi?
+ *
+ * `undefined` "veri yok" demektir ve zaten atlanır. Ama `NaN` ve `Infinity`
+ * de ölçüm değildir: sıfıra bölme, boş seriden ortalama ya da bozuk bir
+ * girdiden gelirler. Kuralı bunlarla çalıştırmak, olmayan bir ölçümden
+ * kullanıcıya uyarı üretmek olur.
+ *
+ * `0` ise gerçek bir ölçümdür ve **atlanmamalıdır** — %0 kâr marjı en kritik
+ * durumdur.
+ */
+function olculdu(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 export class BIEngine {
   public static evaluate(input: EComAccountingMetricsInput): BIEngineEvaluationResult {
     const riskSignals: BusinessRiskSignal[] = [];
@@ -19,6 +34,8 @@ export class BIEngine {
     // Rule 1: Stok Tükenme Riski (Inventory Runrate)
     if (input.skuInventory && input.skuInventory.length > 0) {
       for (const item of input.skuInventory) {
+        // Ölçülemeyen stok günü kayıt atlanır; uydurma uyarı üretilmez.
+        if (!olculdu(item.stockDays)) continue;
         if (item.stockDays < 7) {
           riskSignals.push({
             id: `risk-stock-critical-${item.sku}`,
@@ -67,7 +84,7 @@ export class BIEngine {
     }
 
     // Rule 2: Karlılık Marjı (Profit Margin)
-    if (input.profitMarginPct !== undefined) {
+    if (olculdu(input.profitMarginPct)) {
       const marginPctInt = Math.round(input.profitMarginPct * 100);
       if (input.profitMarginPct < 0.05) {
         riskSignals.push({
@@ -99,7 +116,7 @@ export class BIEngine {
     }
 
     // Rule 3: Reklam Verimliliği (ROAS)
-    if (input.roas !== undefined) {
+    if (olculdu(input.roas)) {
       if (input.roas < 2.0) {
         riskSignals.push({
           id: 'risk-roas-critical',
@@ -126,7 +143,7 @@ export class BIEngine {
     }
 
     // Rule 4: İade Oranı (Return Rate)
-    if (input.returnRatePct !== undefined) {
+    if (olculdu(input.returnRatePct)) {
       const returnPctInt = Number((input.returnRatePct * 100).toFixed(1));
       if (input.returnRatePct > 0.08) {
         riskSignals.push({
@@ -161,7 +178,7 @@ export class BIEngine {
     }
 
     // Rule 6: Müşteri Terk Riski (Churn Rate)
-    if (input.churnRatePct !== undefined && input.churnRatePct > 0.10) {
+    if (olculdu(input.churnRatePct) && input.churnRatePct > 0.10) {
       const churnPctInt = Number((input.churnRatePct * 100).toFixed(1));
       riskSignals.push({
         id: 'risk-churn-warning',
@@ -220,15 +237,18 @@ export class BIEngine {
      * "işlerim yolunda" diye okur; oysa doğru cümle "değerlendirecek veri
      * bulamadım"dır. Kanıtın yokluğu, sağlığın kanıtı değildir.
      */
+    // Sayım, kuralın gerçekten **çalıştırılabildiği** durumları sayar:
+    // NaN/Infinity gelen bir ölçüm değerlendirilmiş sayılmaz, aksi hâlde
+    // hiçbir kural işletilmediği hâlde "sağlıklı" denebilirdi.
     const evaluatedRules = [
-      Boolean(input.skuInventory && input.skuInventory.length > 0) || input.inventoryDays !== undefined,
-      input.profitMarginPct !== undefined,
-      input.roas !== undefined,
-      input.returnRatePct !== undefined,
-      input.cashFlow30dForecast !== undefined,
-      input.churnRatePct !== undefined,
+      Boolean(input.skuInventory?.some((item) => olculdu(item.stockDays))) || olculdu(input.inventoryDays),
+      olculdu(input.profitMarginPct),
+      olculdu(input.roas),
+      olculdu(input.returnRatePct),
+      olculdu(input.cashFlow30dForecast),
+      olculdu(input.churnRatePct),
       Boolean(input.nlpTopComplaint),
-      input.salesGrowthVsLastWeekPct !== undefined
+      olculdu(input.salesGrowthVsLastWeekPct)
     ].filter(Boolean).length;
 
     let overallHealthStatus: BIEngineEvaluationResult['overallHealthStatus'];

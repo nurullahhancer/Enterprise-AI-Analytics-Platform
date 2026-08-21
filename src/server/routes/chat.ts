@@ -278,12 +278,12 @@ Yalnızca kaynaklarda açıkça bulunan bilgileri kullan. Her önemli iddianın 
             warnings: latestResult?.warnings || []
           } : null,
           specializedDomainAnalysis: await (async () => {
-            let intel = null;
+            let intel: Awaited<ReturnType<typeof getDatasetIntelligence>> = null;
             if (dataset.datasetIds && dataset.datasetIds.length > 0) {
               intel = await getDatasetIntelligence(organizationId, String(dataset.datasetIds[0]));
             }
             const primaryType = intel?.classification.primaryType || 'generic_tabular';
-            return runSpecializedAnalysis(dataset.file_content, primaryType);
+            return runSpecializedAnalysis(dataset.file_content, primaryType, undefined, undefined, intel?.semanticMapping);
           })()
         };
         context = JSON.stringify(evidence);

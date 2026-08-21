@@ -2,6 +2,185 @@
 
 ## Unreleased — production hardening
 
+### Date columns were being given meaningless numeric statistics
+
+- The profiler computed min/max/mean/median/stdDev for **every** column without
+  checking its type. `columnToNumbers` turns `05/01/2023` into `5012023` once the
+  slashes are stripped, so the "Veri Profili" screen showed, for a date column:
+  `min=1.122.023  max=28.072.023  mean=13.252.023`. None of those numbers mean
+  anything — and the same screen separately showed the correct date range
+  (2023-01-05 – 2023-12-01), so one column carried two contradictory readings.
+  Numeric-looking invoice numbers had the same problem: a document number has no
+  average.
+- Statistics are now computed only when the column type is `numeric` or
+  `currency`; otherwise they are `null`, not `0`. Consumers were already gated on
+  `role === 'metric'` (quality outlier warnings, forecast target candidates), so
+  nothing downstream loses input — verified by test.
+
+### Measured: what actually happens to a large retail file
+
+`scripts/olcek-denemesi.ts` runs the ingestion pipeline at increasing row counts
+and reports the acceptance decision, per-stage timing and memory. Findings:
+
+| rows | size | accepted | parse | profile | classify | total | memory |
+|---|---|---|---|---|---|---|---|
+| 10.000 | 0,7 MB | yes | 44 ms | 251 ms | 8 ms | 306 ms | 9 MB |
+| 50.000 | 3,6 MB | yes | 180 ms | 1.092 ms | 3 ms | 1.276 ms | 50 MB |
+| 100.000 | 7,3 MB | **no** | 321 ms | 2.152 ms | 1 ms | 2.854 ms | 194 MB |
+| 1.000.000 | 73 MB | **no** | 5.605 ms | 29.086 ms | 1 ms | 38.334 ms | 1.019 MB |
+
+- **50.000 rows is a hard ceiling**, not a configurable default:
+  `boundedInteger('MAX_DATASET_ROWS', 50_000, 1, 50_000)` clamps the maximum, so
+  the environment variable cannot raise it. Confirmed against the running
+  production stack: 49.000 rows → HTTP 200; 51.000 rows → HTTP 400. The verified
+  99.457-row Istanbul retail dataset is rejected outright.
+- **Profiling, not parsing, is the cost.** At 250.000 rows parsing takes 756 ms
+  and profiling 7.628 ms. Within profiling the largest single item is
+  `columnToNumbers`, which runs on every column including plainly textual ones —
+  measured at 0% numeric conversion for 6 of 10 columns in a retail file.
+- **Memory is roughly 1 GB per million rows**, which is the practical ceiling for
+  a single Node process serving concurrent uploads.
+
+The correctness fix above removes some of that wasted work, but the measured
+effect at these sizes is within run-to-run noise; it was made for correctness,
+not speed.
+
+### Missing cost is now something the user can fix, not just be told about
+
+The previous release made the engine refuse to compute a margin when cost data
+was incomplete. That was correct but a dead end: the SME knows its costs, they
+are simply not in the file. This release turns "I can't calculate that" into a
+one-screen task.
+
+- **Cost-gap report** (`GET /api/costs/gaps`): reduces the missing rows to the
+  shortest list a person can actually fill — the distinct product/service values
+  that lack a cost, ranked by the revenue they carry, so the first few entries
+  close the most. Reports the row count, revenue, and quantity behind each, plus
+  which key column and cost basis apply. Nothing is estimated: the report only
+  measures and asks.
+- The key column is chosen from the data, not assumed: identifier-like columns
+  (invoice no, document no, code, reference) are excluded because they take one
+  value per row, and candidates are ranked by how specifically they name a
+  product. The user can pick a different column, and the list re-computes.
+- **Manual cost entry** (`PUT`/`DELETE /api/costs/manual`, table
+  `dataset_manual_costs` under forced RLS): a per-product unit cost (× quantity)
+  or a flat per-row cost. Values are validated (non-negative, finite, sanity
+  ceiling, three-letter currency), attributed to the person who entered them,
+  and deleted with the dataset so they can never re-attach to a later dataset
+  that reuses the id.
+- **The entered value stays visibly the user's own.** It is a fact the user
+  asserted, not a number the system produced, so the result carries
+  `costSource` (`file` / `manual` / `file_and_manual`) and `manualCostRows`, and
+  the dashboard says how many rows were computed from hand-entered values. A
+  cost read from the file always wins over a manual entry, so later real
+  accounting data is never silently overwritten by an older guess.
+- **No quantity is ever assumed.** If a unit cost is entered but a row's quantity
+  cannot be read, the row stays costless with `MALIYET_MIKTAR_YOK` rather than
+  quietly treating the quantity as 1. Rows matched by two conflicting entries are
+  left costless too (`MALIYET_CELISKILI`) instead of picking one.
+- Manual costs are part of the dashboard cache key. Without that, saving a cost
+  would leave the screen showing the previous "margin cannot be calculated"
+  result.
+
+### Sales files were never getting a profit figure at all
+
+- A Turkish SME's most common file is a sales list that also carries a cost
+  column. The classifier calls it `sales`, and the dispatcher only ran the
+  financial engine for `financial` — so gross profit, margin, VAT and monthly
+  flow were never computed for the most common file in the product. The financial
+  engine now also runs for `sales` datasets, and is attached only when it
+  actually found a revenue column (an empty "Financial Analysis" block would
+  suggest there was something to compute).
+- Verified end-to-end on the running production stack with a semicolon-delimited
+  Turkish file: 33.3% cost coverage → margin refused → two unit costs entered →
+  total cost 2.800, gross profit 1.700, margin 37,8%, matching the hand
+  calculation, with the manual-source warning attached.
+
+### Two defects found while testing this
+
+- `PUT /api/costs/manual` read the dataset id only from the query string, so a
+  client sending it in the body had its costs written to whatever dataset
+  happened to be active. A silently wrong target is worse than an error: the user
+  cannot tell that costs entered for file A landed on file B. The id is now read
+  from the body as well and always validated inside the caller's organization.
+- The "atomically preserves one administrator" test asserted that exactly one of
+  two concurrent demotions is refused, but the guard counts admins globally — so
+  whenever an earlier test left a third admin behind, both demotions were
+  correctly allowed and the test failed at random. It now demotes any other
+  admins first, which makes the last-admin path deterministic without weakening
+  what it proves.
+
+Full suite: **907 passing on PostgreSQL, 905 passing on SQLite**, lint and build
+clean.
+
+### Turkish CSV files were never actually readable
+
+- **The field delimiter was hard-coded to a comma.** Windows' Turkish locale uses
+  `;` as the list separator, so Excel's "CSV" export — and the exports from
+  Paraşüt, Logo, Mikro and Netsis — are semicolon-delimited. Every one of those
+  files parsed as a *single* column. Accounting import ended with "0 belge"; the
+  general upload produced a one-column dataset. Verified against the running
+  production stack: the same file that imported 0 of 3 documents before now
+  imports 3 of 3, with `10.000,00` read as `10000` and `05/01/2026` as 5 January.
+- `inferDelimiter` decides the delimiter **once per file** from column-count
+  consistency across sampled rows, the same discipline already applied to the
+  decimal separator and date order: the evidence is not in a single cell, so the
+  decision is not made per cell. Candidates are `,` `;` tab `|`; a file that no
+  candidate splits consistently falls back to the comma, so existing
+  comma-delimited files behave exactly as before. `parseCsv(text, delimiter?)`
+  still accepts an explicit delimiter where the format is known.
+
+### Cost data status — a missing cost is no longer a zero
+
+- **A partially-filled cost column silently inflated the gross margin.** Rows with
+  an empty cost cell still counted toward revenue but contributed 0 to cost, so a
+  file with cost on half its rows reported a confident, wrong margin. The
+  financial engine now reports `costDataStatus` (`complete` / `partial` /
+  `missing`) and `costCoveragePct`, and computes gross profit, margin, break-even
+  and monthly net flow **only** when cost is complete. On partial coverage it
+  returns `null` with a `MALIYET_KISMI` warning naming how many rows are missing.
+- The rule is data-shape aware, because a blank cost is not always missing data.
+  In a canonical accounting ledger, sales documents fill the revenue column and
+  purchase/expense documents fill the cost column — on *different rows*, by
+  design. The engine distinguishes the two shapes from the data itself (are there
+  rows carrying both revenue and cost?) rather than from header names, so
+  accounting imports keep their margins and line-item files get the check.
+- `monthlyCashFlow.outflow` and `.net` are now `number | null`. `strictNullChecks`
+  immediately flagged the dashboard code that would have rendered the fabricated
+  zero — the type change was the thing that found the remaining UI surface.
+- Amounts in the financial section are formatted in the **reporting currency**
+  instead of always prefixing `₺`; when the file has no currency column the
+  amount is shown without a symbol and a note says the unit is unknown.
+
+### The connector sync lease never locked anything on PostgreSQL
+
+- `acquireConnectorSyncLease` decided whether a lease was still held with
+  `existing.sync_lease_expires_at > nowIso` — a **string** comparison. PostgreSQL
+  returns `timestamptz` as a `Date`, and `Date > string` coerces the date to
+  `"Fri Aug 21 2026 09:00:00 GMT+0000"` and compares it letter by letter, which is
+  always `false`. The mutual exclusion was inert on the only dialect production
+  uses; two scheduler ticks could sync the same connector at once.
+- The comparison now goes through `src/lib/dbTime.ts` (`databaseTimestampMs` /
+  `isAfter`), which normalises `Date`, ISO text and SQLite's timezone-less
+  `CURRENT_TIMESTAMP` shape to epoch milliseconds, and treats an unreadable value
+  as expired rather than as valid forever.
+- The root cause was a **type that lied**: `ScheduledConnection` declared these
+  columns as `string`, so TypeScript could not reject the comparison. They are now
+  typed `DatabaseTimestamp = string | Date | null`, which makes the same mistake a
+  compile error.
+
+### The migration path is now tested on the dialect production runs
+
+- `schema.test.ts` used `PRAGMA table_info(...)` and inserted legacy
+  `organization_id IS NULL` rows directly, so on PostgreSQL it failed with a
+  syntax error and an RLS violation — meaning the riskiest code in the system, the
+  schema migration, was never exercised against PostgreSQL. Introspection is now
+  dialect-aware (`information_schema` / `pg_indexes`), the legacy-row setup
+  suspends RLS the way a pre-RLS database actually looked, and a new assertion
+  confirms forced RLS is back on after the migration.
+- Full suite against PostgreSQL: **873 passing, 0 failing** (previously 847 with 45
+  skipped and 3 that could not run at all).
+
 ### Performance and dashboard reliability
 
 - Fixed a crash that emptied the "Derin Alan Analitiği" tab: the financial engine
@@ -55,6 +234,89 @@ actions a customer performs, rather than auditing internals.
   Karar Motoru (BI Engine)", "TF-IDF + NLP Motoru", "RAG & PDF Havuzu", "ETL İş Akışı",
   "RBAC rolleri" and "Median Imputation" now read as plain Turkish. A shopkeeper is the
   buyer; these labels described the implementation, not the value.
+
+### Running the production configuration found two lost fixes
+
+Container images could not be pulled in this environment, so the stack was run in the
+same configuration the containers use: `NODE_ENV=production`, PostgreSQL 17-style setup
+on a local PostgreSQL 16 with the same init scripts (app role `NOSUPERUSER`,
+`NOBYPASSRLS`), the real FastAPI ML service, and the production config validator.
+
+- The validator refused to start on a low-entropy `DATA_ENCRYPTION_KEY` — fail-closed
+  working as designed. 28 tables came up with row-level security **forced**, and a
+  two-tenant test confirmed neither workspace can see the other's files or totals.
+
+- **The build failed, and it was right to.** `getAnalysisScopeState` did not exist in the
+  delivered `combined.ts`: the archive containing it had been produced while the device
+  bridge was down and never reached the working tree. Comparing the two trees found 12
+  files out of sync — and, importantly, the divergence ran **both ways**. The delivered
+  tree contained two fixes the working copy lacked: a timezone correction in
+  `refreshTokens.ts` (SQLite's `CURRENT_TIMESTAMP` has no zone and was being read as
+  local time) and `formatDateOnly` in the profiler in place of `toISOString()`, which
+  shifts a local date back a day. Both were merged in rather than overwritten.
+
+- **The Python date fix had been lost the same way.** `ml-service/app/dates.py` in the
+  delivered tree was the older version with a hard-coded `dayfirst=True`; the
+  column-level `infer_dayfirst` never arrived. The symptom was not a wrong number but a
+  refusal: on the real 1000-row file the service reported *"dated observations do not
+  form a defensible regular daily, business-day, weekly, monthly or quarterly series"*
+  and produced no forecast at all. The series is in fact perfectly regular — 89
+  consecutive days, 1 January to 30 March 2019, zero gaps. Misparsing month-first dates
+  as day-first stretched it across twelve months and manufactured the gaps that the
+  frequency check then correctly rejected. With the fix restored the same request
+  returns a validated forecast: 71 training rows, 18 held out, nested time-series
+  validation, MASE 0.77 against the naive baseline — and two honest warnings that
+  out-of-sample R² is not positive and SMAPE is 37.9%, so the point estimate should not
+  drive stock or staffing decisions on its own.
+
+- ML service tests: 107 pass (six had been lost with the older `dates.py`).
+
+### Mixed currencies, and a rule that stops the bug class from returning
+
+Asked why calculation errors kept surfacing, the honest answer turned out to be
+structural rather than incidental: `toNumber("1.234")` cannot be correct, because
+the information needed to answer is not in its argument — the same string is 1,234
+in English convention and 1234 in Turkish. `parseFlexibleDate("05/03/2026")` has the
+same problem. Every call site passing a single value was wrong by construction, which
+is why fixing one place never ended it: the wrongly-shaped tool stayed on the shelf.
+
+- **Totals mixed currencies silently.** 1000 TRY + 1000 USD + 2000 TRY was reported as
+  "4000" with no warning, even though the canonical accounting format already carries
+  `para_birimi` and `kur` columns that nothing read. For a business selling on Etsy or
+  Amazon this makes the profit reading meaningless. The financial engine now reads both:
+  with an exchange-rate column it converts (rate comes from the data, not a guess) and
+  says so; without one it refuses to produce a total, names the currencies it found, and
+  tells the user what to do about it.
+- The same defect existed independently in `buildDatasetSummary`, which feeds the
+  dashboard headline, the KPI widget, the report export and the chat context — so after
+  the financial engine was fixed the dashboard still showed "₺4.000". Fixed there too,
+  including the grouped chart data and the "highest values" list, which had been
+  labelling 1000 USD as ₺1.000.
+- A KPI card rendering a null value as "₺0" was showing a fabricated number in place of
+  a missing one. It now renders "—" with the reason.
+
+- **Added a guard so this class cannot come back.** `npm run lint` now runs
+  `scripts/check-numeric-parsing.mjs` before `tsc`. It fails the build when the
+  single-value parsers are imported into analysis code, and — the case that actually
+  happened — when a module defines its own local copy of them, which is how the data
+  profiler ended up with a `toNumber` that stripped every dot as a thousands separator.
+  The check carries the measured reasons in its own header, and it is itself covered by
+  seven tests, because a rule that silently passes is worse than no rule. It caught one
+  remaining site the moment it was written (`accounting/mapping.ts`).
+- Converted the last four per-value call sites (`sales`, `feedback`, two in `pipeline`).
+  Exactly one call remains in the whole codebase, inside `toNumberWithSeparator`, which
+  is its legitimate home.
+
+- **Enabled `strictNullChecks`.** The project had it off, which is why
+  `financial.totalCost.toLocaleString()` on a null could reach production and blank the
+  Deep Analytics tab earlier in this work. Turning it on surfaced 30 errors; all are
+  fixed, including two live crash paths introduced by the currency change itself
+  (`summary.grossMargin.toFixed()` in the insight builder and in the report export).
+
+- Extended the real-data acceptance test to the rest of the pipeline: "Veriye Sor"
+  grouped by branch and by month, the ETL output, and the dashboard summary are now all
+  asserted against figures computed independently in Python from the raw file — 1000
+  rows, three months, 322.966,75 total.
 
 ### The same column-level decision, applied everywhere it was still missing
 

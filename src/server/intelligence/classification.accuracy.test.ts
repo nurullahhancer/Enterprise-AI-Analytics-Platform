@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildDatasetProfile } from './profiler';
 import { classifyDataset } from './classifier';
+import { analyzeDatasetIntelligence } from './engine';
 
 /**
  * Veri türü tanıma doğruluk paketi.
@@ -47,6 +48,18 @@ const cases: Case[] = [
   { name: 'Sensor / IoT', expected: 'generic_tabular', csv:
     'zaman,cihaz_id,sicaklik,nem,basinc\n2026-01-01T00:00,C1,21.4,45,1012\n2026-01-01T01:00,C1,21.1,46,1011\n2026-01-01T02:00,C2,19.8,52,1013\n' },
 
+  { name: 'IBM calisan kaybi ve memnuniyet olcekleri', expected: 'hr', csv:
+    'Age,Attrition,Department,EmployeeNumber,JobRole,JobSatisfaction,EnvironmentSatisfaction,MonthlyIncome,YearsAtCompany\n41,Yes,Sales,1,Sales Executive,4,2,5993,6\n49,No,Research & Development,2,Research Scientist,2,3,5130,10\n37,Yes,Research & Development,4,Laboratory Technician,3,4,2090,0\n' },
+
+  { name: 'Urun kartlari ve stok politikasi', expected: 'inventory', csv:
+    'Product_Name,Catagory,Warehouse_Location,Product_ID,Stock_Quantity,Reorder_Level,Unit_Price,Sales_Volume\nBell Pepper,Vegetables,North,P-1,46,64,4.60,96\nApple,Fruit,South,P-2,120,40,2.50,80\nMilk,Dairy,North,P-3,15,25,1.90,140\n' },
+
+  { name: 'IBB lokasyon tablosu', expected: 'generic_tabular', csv:
+    'LOCATION_NAME,LONGITUDE,LATITUDE\n007-Kumburgaz Itfaiye,28.468128,41.039792\n024-Beykoz Koru Sosyal Tesisleri,29.1001,41.1202\n75. YIL YUZME HAVUZU,28.9001,41.0202\n' },
+
+  { name: 'Finansal transfer ve risk islemleri', expected: 'financial', csv:
+    'timestamp,sending_address,receiving_address,amount,transaction_type,location_region,risk_score,anomaly\n2022-04-11 12:47:27,0xabc1,0xdef1,796.94,transfer,Europe,18.75,low_risk\n2022-04-12 10:10:00,0xabc2,0xdef2,120.50,purchase,Asia,72.10,high_risk\n2022-04-13 09:05:00,0xabc3,0xdef3,300.00,sale,Africa,35.00,moderate_risk\n' },
+
   { name: 'Karisik satis + muhasebe', expected: ['sales', 'financial'], csv:
     'fatura_tarihi,fatura_no,musteri,urun,adet,birim_fiyat,matrah,kdv_tutari,net_tutar\n2026-01-01,F-1,ABC,Kalem,10,5,50,10,60\n2026-01-02,F-2,XYZ,Defter,4,25,100,20,120\n2026-01-03,F-3,Mega,Silgi,20,2,40,8,48\n' }
 ];
@@ -75,6 +88,42 @@ describe('classifyDataset — veri turu tanima dogrulugu', () => {
 
     const result = classifyDataset(buildDatasetProfile(csv));
     expect(result.primaryType).toBe('sales');
+  });
+
+  it('invoice_no iceren perakende satirlarini muhasebe sanmaz', () => {
+    const csv = [
+      'invoice_no,customer_id,category,quantity,price,total_amount,invoice_date,shopping_mall',
+      'I1,C1,Giyim,2,100,200,2026-01-02,Forum',
+      'I2,C2,Kitap,1,80,80,2026-01-03,Kanyon',
+      'I3,C1,Giyim,1,140,140,2026-02-01,Forum'
+    ].join('\n');
+
+    expect(classifyDataset(buildDatasetProfile(csv)).primaryType).toBe('sales');
+  });
+
+  it('stok_kodu iceren Online Retail hareketini envanter veya muhasebe sanmaz', () => {
+    const csv = [
+      'fatura_no,stok_kodu,urun,tarih,adet,birim_fiyat,musteri_id,ulke,toplam_tutar,hareket_tipi',
+      '536367,22749,FELTCRAFT PRINCESS CHARLOTTE DOLL,2010-12-01,8,3.75,13047,United Kingdom,30.00,satis',
+      '536369,21756,BATH BUILDING BLOCK WORD,2010-12-01,3,5.95,13047,United Kingdom,17.85,satis',
+      '536370,10002,INFLATABLE POLITICAL GLOBE,2010-12-01,48,0.85,12583,France,40.80,satis'
+    ].join('\n');
+
+    const intelligence = analyzeDatasetIntelligence(csv, 'online-retail');
+    expect(intelligence.classification.primaryType).toBe('sales');
+    expect(intelligence.semanticMapping.assignments.line_total).toBe('toplam_tutar');
+    expect(intelligence.semanticMapping.assignments.quantity).toBe('adet');
+    expect(intelligence.semanticMapping.assignments.unit_price).toBe('birim_fiyat');
+  });
+
+  it('urun satiri olsa bile KDV ve matrah tasiyan belgeyi finans olarak korur', () => {
+    const csv = [
+      'fatura_no,fatura_tarihi,cari_hesap,urun,adet,birim_fiyat,matrah,kdv_tutari,net_tutar',
+      'F1,2026-01-01,ABC,Danismanlik,1,1000,1000,200,1200',
+      'F2,2026-01-02,XYZ,Bakim,1,500,500,100,600'
+    ].join('\n');
+
+    expect(classifyDataset(buildDatasetProfile(csv)).primaryType).toBe('financial');
   });
 
   it('tanidigi turde gerekce (matchedSignals) doner', () => {

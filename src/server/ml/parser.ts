@@ -3,7 +3,71 @@
  * Extracted from server.ts for modularity.
  */
 
-export function parseCsv(text: string): string[][] {
+/**
+ * Desteklenen alan ayıraçları. Sıra önemlidir: eşit puanda önce gelen kazanır,
+ * yani belirsizlikte tarihsel davranış (virgül) korunur.
+ */
+export const CSV_DELIMITERS = [',', ';', '\t', '|'] as const;
+export type CsvDelimiter = (typeof CSV_DELIMITERS)[number];
+
+/** Çıkarım için okunacak en fazla karakter — büyük dosyada tüm metni taramayalım. */
+const DELIMITER_SAMPLE_CHARS = 64_000;
+/** Çıkarım için değerlendirilecek en fazla satır. */
+const DELIMITER_SAMPLE_ROWS = 20;
+/** Bir adayın kabul edilmesi için satırların bu oranı aynı kolon sayısını vermeli. */
+const DELIMITER_MIN_CONSISTENCY = 0.8;
+
+/**
+ * Alan ayıracını dosya başına BİR kez belirler.
+ *
+ * Neden çıkarım gerekiyor: Windows'un Türkçe bölge ayarında liste ayıracı
+ * ";" olduğundan Excel'in "CSV" çıktısı ve Paraşüt/Logo/Mikro dışa
+ * aktarımları noktalı virgülle ayrılır. Ayıraç virgül varsayıldığında bu
+ * dosyalar tek kolon olarak okunuyor, tüm satırlar reddediliyordu.
+ *
+ * Karar, ondalık ayıracı ve tarih sırası kararlarıyla aynı disiplini izler:
+ * kanıt tek bir hücrede değil kolon/dosya düzeyinde olduğu için karar da o
+ * düzeyde verilir. Hiçbir aday tutarlı bir çok-kolonlu tablo üretemiyorsa
+ * virgüle geri dönülür; yani mevcut virgüllü dosyaların davranışı değişmez.
+ */
+export function inferDelimiter(text: string): CsvDelimiter {
+  const sample = text.length > DELIMITER_SAMPLE_CHARS ? text.slice(0, DELIMITER_SAMPLE_CHARS) : text;
+  if (sample.trim().length === 0) return ',';
+
+  // Örnek kırpıldıysa son satır yarım kalmış olabilir; onu puanlamaya katmayız.
+  const truncated = sample.length < text.length;
+  let best: CsvDelimiter = ',';
+  let bestScore = 0;
+
+  for (const candidate of CSV_DELIMITERS) {
+    let rows: string[][];
+    try {
+      rows = parseCsvWithDelimiter(sample, candidate, DELIMITER_SAMPLE_ROWS);
+    } catch {
+      // Kırpılmış örnekte kapanmamış tırnak: bu aday puanlanamaz.
+      continue;
+    }
+    if (rows.length === 0) continue;
+    const fieldCount = rows[0].length;
+    // Tek kolon, "bu ayıraç dosyada yok" demektir.
+    if (fieldCount < 2) continue;
+    const dropLast = (truncated || rows.length >= DELIMITER_SAMPLE_ROWS) && rows.length > 1;
+    const judged = dropLast ? rows.slice(0, -1) : rows;
+    const matching = judged.filter((row) => row.length === fieldCount).length;
+    const consistency = matching / judged.length;
+    if (consistency < DELIMITER_MIN_CONSISTENCY) continue;
+    // Tutarlılık eşit olduğunda daha çok kolon üreten aday gerçek ayıraçtır.
+    const score = consistency * fieldCount;
+    if (score > bestScore) {
+      bestScore = score;
+      best = candidate;
+    }
+  }
+
+  return best;
+}
+
+function parseCsvWithDelimiter(text: string, delimiter: CsvDelimiter, maxRows?: number): string[][] {
   const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rows: string[][] = [];
   let row: string[] = [];
@@ -18,6 +82,7 @@ export function parseCsv(text: string): string[][] {
   };
 
   for (let index = 0; index < normalized.length; index += 1) {
+    if (maxRows !== undefined && rows.length >= maxRows) break;
     const character = normalized[index];
     if (character === '"') {
       if (quoted && normalized[index + 1] === '"') {
@@ -26,7 +91,7 @@ export function parseCsv(text: string): string[][] {
       } else {
         quoted = !quoted;
       }
-    } else if (character === ',' && !quoted) {
+    } else if (character === delimiter && !quoted) {
       row.push(cell.trim());
       cell = '';
     } else if (character === '\n' && !quoted) {
@@ -37,8 +102,18 @@ export function parseCsv(text: string): string[][] {
   }
 
   if (quoted) throw new Error('CSV dosyasında kapanmamış bir tırnak işareti var.');
+  if (maxRows !== undefined && rows.length >= maxRows) return rows;
   if (cell.length > 0 || row.length > 0) finishRow();
   return rows;
+}
+
+/**
+ * CSV metnini tabloya çevirir. `delimiter` verilmezse ayıraç dosyadan
+ * çıkarılır (bkz. `inferDelimiter`); kanonik CSV gibi ayıracı kesin bilinen
+ * yerlerde açıkça geçirilmelidir.
+ */
+export function parseCsv(text: string, delimiter?: CsvDelimiter): string[][] {
+  return parseCsvWithDelimiter(text, delimiter ?? inferDelimiter(text));
 }
 
 /**
@@ -255,6 +330,12 @@ export function columnToNumbers(values: string[]): Array<number | null> {
 
 export function normalizeLabel(value: string): string {
   return value
+    // ERP/API exports frequently use camelCase/PascalCase instead of visible
+    // separators: InvoiceNumber, TotalTax, GLAccount, VATAmount. Split both
+    // ordinary word boundaries and acronym-to-word boundaries before lower
+    // casing so the same vocabulary covers CSV labels and JSON-derived keys.
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .toLocaleLowerCase("tr-TR")
     .replace(/ı/g, "i")
     .normalize("NFD")
@@ -432,6 +513,8 @@ export function isIdentifierHeader(header: string): boolean {
   if (!name) return false;
   return (
     /(^| )(id|uuid|guid|key|sku|ean|iban)( |$)/.test(name) ||
+    /^(user|item|order|orderdetail|address|customer|product|stock|transaction|record|employee|personnel)(id|code|key|no|number)$/.test(name) ||
+    /^(username|login|kullanici adi)$/.test(name) ||
     /(^| )(kod|kodu|code|ref|referans|barkod|barcode|email|mail|telefon|phone|gsm|zip)( |$)/.test(name) ||
     /(posta kodu|postal code|tc kimlik|vergi no|vergi numarasi|tax no|tax number)/.test(name) ||
     /(siparis|order|fatura|invoice|musteri|customer|urun|product|stok|stock|islem|transaction|kayit|record|personel|employee|calisan) (no|numara|numarasi|number)$/.test(name)

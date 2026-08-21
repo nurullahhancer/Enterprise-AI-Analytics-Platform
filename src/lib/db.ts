@@ -452,6 +452,14 @@ async function deleteDatasetDerivedRecords(
     [organizationId, String(datasetId)]
   );
 
+  // Elle girilen maliyetler veri setine bağlıdır; veri seti silindiğinde
+  // birlikte silinmezlerse aynı kimliği alan yeni bir veri setine sessizce
+  // yapışır ve yanlış bir maliyet tablosu doğururlardı.
+  await transaction.run(
+    'DELETE FROM dataset_manual_costs WHERE organization_id = ? AND dataset_id = ?',
+    [organizationId, String(datasetId)]
+  );
+
   // `dataset_ids_json` bir JSON dizisi; dialektten bağımsız kalmak için
   // ayrıştırma SQL'de değil burada yapılır. Kayıt sayısı organizasyon başına
   // saklama sınırıyla (birkaç yüz) zaten sınırlı.

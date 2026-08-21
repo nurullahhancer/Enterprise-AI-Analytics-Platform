@@ -32,15 +32,20 @@ secrets/
 # Logs and OS/editor noise
 *.log
 .DS_Store
+Thumbs.db
+desktop.ini
 .idea/
+.vscode/
 .pytest_cache/
 .ruff_cache/
+
+# Local working folders (transfer staging, pending deletions)
+_sync/
+_to_delete/
 
 # Large binaries and archives
 public/downloads/*.zip
 public/downloads/*.apk
-_sync/
-_to_delete/
 
 # Python virtual environment and caches
 __pycache__/

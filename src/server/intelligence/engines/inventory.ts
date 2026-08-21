@@ -17,13 +17,14 @@
  */
 
 import { columnToNumbers, normalizeLabel, parseCsvShared } from '../../ml/parser';
-import type { InventorySpecializedAnalysis } from '../types';
+import type { InventorySpecializedAnalysis, SemanticColumnMapping } from '../types';
+import { semanticColumnIndex, semanticColumnIndexOrFallback } from '../semanticMapper';
 
-const SKU_PATTERN = /sku|stok kodu|urun kodu|barkod|item|malzeme kodu|parca/;
-const STOCK_PATTERN = /(^| )(stok|mevcut|eldeki|on hand|bakiye)( |$)|stok miktari|stok adedi/;
+const SKU_PATTERN = /sku|stok kodu|urun kodu|product id|productid|barkod|item|malzeme kodu|parca/;
+const STOCK_PATTERN = /(^| )(stok|stock|mevcut|current stock|eldeki|on hand|bakiye)( |$)|stok miktari|stok adedi|stock quantity/;
 const THRESHOLD_PATTERN = /kritik|asgari|minimum|min stok|safety|emniyet|esik|reorder|siparis noktasi/;
 /** Devir hızı için gereken çıkış/satış verisi. */
-const OUTFLOW_PATTERN = /satilan|satis adedi|cikis|tuketim|kullanim|sold|consumed|issued|sevk/;
+const OUTFLOW_PATTERN = /satilan|satis adedi|satis hacmi|sales volume|cikis|tuketim|kullanim|sold|consumed|issued|sevk/;
 
 function columnValues(body: string[][], index: number): string[] {
   return index < 0 ? [] : body.map((row) => (row[index] ?? '').trim());
@@ -33,7 +34,7 @@ function findIndex(headers: string[], pattern: RegExp): number {
   return headers.findIndex((header) => pattern.test(header));
 }
 
-export function analyzeInventoryDataset(fileContent: string): InventorySpecializedAnalysis {
+export function analyzeInventoryDataset(fileContent: string, semanticMapping?: SemanticColumnMapping): InventorySpecializedAnalysis {
   const rows = parseCsvShared(fileContent);
   const empty: InventorySpecializedAnalysis = {
     totalSkus: 0,
@@ -53,10 +54,15 @@ export function analyzeInventoryDataset(fileContent: string): InventorySpecializ
   const headers = rawHeaders.map(normalizeLabel);
   const body = rows.slice(1);
 
-  const skuIdx = findIndex(headers, SKU_PATTERN);
-  const stockIdx = findIndex(headers, STOCK_PATTERN);
-  const thresholdIdx = findIndex(headers, THRESHOLD_PATTERN);
-  const outflowIdx = findIndex(headers, OUTFLOW_PATTERN);
+  const mappedIndex = (field: string, fallback: number): number => {
+    return semanticColumnIndexOrFallback(semanticMapping, field, rawHeaders, fallback);
+  };
+  const skuIdx = mappedIndex('sku', findIndex(headers, SKU_PATTERN));
+  const stockIdx = mappedIndex('stock_quantity', findIndex(headers, STOCK_PATTERN));
+  const safetyStockIdx = semanticColumnIndex(semanticMapping, 'safety_stock', rawHeaders);
+  const reorderPointIdx = semanticColumnIndex(semanticMapping, 'reorder_point', rawHeaders);
+  const thresholdIdx = safetyStockIdx !== -1 ? safetyStockIdx : reorderPointIdx !== -1 ? reorderPointIdx : findIndex(headers, THRESHOLD_PATTERN);
+  const outflowIdx = mappedIndex('outflow', findIndex(headers, OUTFLOW_PATTERN));
 
   const warnings: string[] = [];
   if (stockIdx === -1) warnings.push('STOK_KOLONU_YOK: Mevcut stok miktarını içeren bir kolon bulunamadı; stok analizi üretilemedi.');

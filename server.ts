@@ -26,6 +26,7 @@ import saasRouter from './src/server/routes/saas';
 import kpiRouter from './src/server/routes/kpis';
 import nlqRouter from './src/server/routes/nlq';
 import accountingRouter from './src/server/routes/accounting';
+import costsRouter from './src/server/routes/costs';
 
 async function startServer() {
   validateProductionConfiguration();
@@ -168,6 +169,7 @@ async function startServer() {
   app.use('/api/kpis',      authenticateJWT, kpiRouter);
   app.use('/api/nlq',       authenticateJWT, nlqRouter);       // /api/nlq/columns, /api/nlq/query
   app.use('/api/accounting', authenticateJWT, accountingRouter); // /api/accounting/profiles, /preview, /import
+  app.use('/api',           authenticateJWT, costsRouter);      // /api/costs/gaps, /api/costs/manual
 
   app.use(['/api', '/reports'], (_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Endpoint bulunamadı.' } });

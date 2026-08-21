@@ -40,6 +40,16 @@ function reuseGraceMs(): number {
   return Number.isFinite(configured) && configured >= 0 ? configured : 30_000;
 }
 
+function databaseTimestampMs(value: string): number {
+  // SQLite CURRENT_TIMESTAMP uses `YYYY-MM-DD HH:mm:ss` in UTC but JavaScript
+  // interprets that timezone-less shape as local time. PostgreSQL/ISO values
+  // that already include a timezone must be left untouched.
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)
+    ? `${value.replace(' ', 'T')}Z`
+    : value;
+  return new Date(normalized).getTime();
+}
+
 export async function rotateRefreshToken(token: string): Promise<
   | { status: 'rotated'; email: string; tokenVersion: number; refresh: IssuedRefreshToken }
   | { status: 'invalid' | 'reuse' | 'raced' }
@@ -54,7 +64,7 @@ export async function rotateRefreshToken(token: string): Promise<
     if (current.consumed_at) {
       // Yarış durumu mu, gerçek yeniden kullanım mı? Ardıl token hâlâ
       // yaşıyorsa ve tüketim çok yeniyse bu bir eşzamanlılık yarışıdır.
-      const consumedAgo = Date.now() - new Date(current.consumed_at).getTime();
+      const consumedAgo = Date.now() - databaseTimestampMs(current.consumed_at);
       const successor = current.replaced_by
         ? await transaction.get<{ revoked_at: string | null; consumed_at: string | null; expires_at: string }>(
             'SELECT revoked_at, consumed_at, expires_at FROM auth_refresh_tokens WHERE id = ?',

@@ -49,4 +49,14 @@ describe('Data Quality Engine', () => {
 
     expect(quality.issues.some((i) => i.message.includes('mükerrer'))).toBe(true);
   });
+
+  it('doğum ve işlem tarihlerinin doğal düzensizliğini kalite hatası saymaz', () => {
+    const rows = ['id,islem_tarihi,dogum_tarihi,tutar'];
+    for (let i = 1; i <= 35; i++) {
+      rows.push(`${i},2026-${String(i % 5 + 1).padStart(2, '0')}-${String(i % 27 + 1).padStart(2, '0')},19${70 + i % 25}-01-${String(i % 27 + 1).padStart(2, '0')},${i * 10}`);
+    }
+    const quality = evaluateDataQuality(buildDatasetProfile(rows.join('\n')), 'sales');
+
+    expect(quality.issues.some((issue) => issue.message.includes('tarih kolonundaki kayıt aralıkları düzensiz'))).toBe(false);
+  });
 });

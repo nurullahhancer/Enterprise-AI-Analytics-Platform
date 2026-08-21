@@ -346,7 +346,10 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
     }
 
     let text = '';
-    let nvidiaUsage: { prompt_tokens?: number; completion_tokens?: number } | undefined = undefined;
+    // Tip açıkça yazılır: değer bir closure içinde atandığı için TypeScript
+    // aksi hâlde `never` olarak daraltıyor.
+    type NvidiaUsage = { prompt_tokens?: number; completion_tokens?: number };
+    let nvidiaUsage: NvidiaUsage | undefined;
     const handleUsage = (usage: { prompt_tokens?: number; completion_tokens?: number }) => {
       if (usage) nvidiaUsage = usage;
     };
@@ -388,7 +391,7 @@ async function generateNvidiaResponseStream(prompt: string, model: string, onChu
       text,
       provider: 'nvidia',
       model,
-      usage: usageFor(prompt, text, nvidiaUsage?.prompt_tokens, nvidiaUsage?.completion_tokens, model)
+      usage: usageFor(prompt, text, (nvidiaUsage as NvidiaUsage | undefined)?.prompt_tokens, (nvidiaUsage as NvidiaUsage | undefined)?.completion_tokens, model)
     };
   } catch (error) {
     if (error instanceof AiProviderError) throw error;

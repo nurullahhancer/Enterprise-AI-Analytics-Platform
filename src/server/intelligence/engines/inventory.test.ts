@@ -89,4 +89,24 @@ describe('Inventory Specialized Engine', () => {
     // Motor toplami iki ondaliga yuvarlar: 12,5 + 8,25 + 10,125 = 30,875 -> 30,88
     expect(result.totalStockQty).toBe(30.88);
   });
+
+  it('yaygin Ingilizce stok export kolonlarini tanir', () => {
+    const csv = [
+      'Product_ID,Stock_Quantity,Reorder_Level,Sales_Volume',
+      'P-1,46,64,96',
+      'P-2,120,40,80',
+      'P-3,15,25,140'
+    ].join('\n');
+    const result = analyzeInventoryDataset(csv);
+
+    expect(result.sourceColumns).toEqual({
+      sku: 'Product_ID',
+      stock: 'Stock_Quantity',
+      threshold: 'Reorder_Level',
+      outflow: 'Sales_Volume'
+    });
+    expect(result.totalStockQty).toBe(181);
+    expect(result.criticalStockCount).toBe(2);
+    expect(result.rowsAnalyzed).toBe(3);
+  });
 });

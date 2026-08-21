@@ -88,3 +88,100 @@ describe('Gerçek market verisi (1000 satır, aa/gg/yyyy)', () => {
     expect(adet.value).toBe(DOGRU.adet);
   });
 });
+
+/**
+ * Aynı gerçek dosyanın boru hattının **diğer uçlarında** da doğru okunması.
+ *
+ * Bir düzeltmenin bir motorda tutup diğerinde tutmaması bu projede defalarca
+ * yaşandı: satış motoru düzeltildi, özet fonksiyonunda hata kaldı; o düzeltildi,
+ * KPI'da kaldı. Bu yüzden doğruluk tek bir yerde değil, kullanıcının sayı
+ * gördüğü her uçta ölçülür.
+ *
+ * Beklenen değerler Python `csv` modülüyle ayrıca hesaplandı.
+ */
+describe('Gerçek market verisi: boru hattının diğer uçları', () => {
+  const SUBE = { A: 106200.3705, B: 106197.672, C: 110568.7065 };
+  const AYLIK = { '2019-01': 116291.87, '2019-02': 97219.37, '2019-03': 109455.51 };
+
+  it('"Veriye Sor" şubeye göre ciroyu doğru toplar', async () => {
+    const { executeQueryPlan } = await import('../nlq/executor');
+    const { validateQueryPlan } = await import('../nlq/planSchema');
+    const { parseCsv } = await import('../ml/parser');
+
+    const katalog = [
+      { name: 'Branch', type: 'categorical' },
+      { name: 'Total', type: 'numeric' }
+    ] as Parameters<typeof validateQueryPlan>[1];
+
+    const dogrulama = validateQueryPlan({
+      groupBy: ['Branch'],
+      aggregate: [{ fn: 'sum', column: 'Total', as: 'ciro' }]
+    }, katalog);
+    expect(dogrulama.ok).toBe(true);
+
+    const sonuc = executeQueryPlan(csv, dogrulama.plan!, parseCsv, katalog);
+    for (const satir of sonuc.rows) {
+      const sube = String(satir.Branch) as keyof typeof SUBE;
+      // Motor toplamları iki ondalığa yuvarlar.
+      expect(satir.ciro).toBeCloseTo(SUBE[sube], 1);
+    }
+    expect(sonuc.rows).toHaveLength(3);
+  });
+
+  it('"Veriye Sor" aya göre gruplarken üç ay üretir, on iki değil', async () => {
+    const { executeQueryPlan } = await import('../nlq/executor');
+    const { validateQueryPlan } = await import('../nlq/planSchema');
+    const { parseCsv } = await import('../ml/parser');
+
+    const katalog = [
+      { name: 'Date', type: 'datetime' },
+      { name: 'Total', type: 'numeric' }
+    ] as Parameters<typeof validateQueryPlan>[1];
+
+    const dogrulama = validateQueryPlan({
+      groupBy: ['Date'],
+      timeColumn: 'Date',
+      timeGrain: 'month',
+      aggregate: [{ fn: 'sum', column: 'Total', as: 'ciro' }]
+    }, katalog);
+    expect(dogrulama.ok).toBe(true);
+
+    const sonuc = executeQueryPlan(csv, dogrulama.plan!, parseCsv, katalog);
+    const bulunan = Object.fromEntries(sonuc.rows.map((satir) => [String(satir.Date), satir.ciro as number]));
+
+    // Ölçüldü: tarih sırası satır satır çözülürken bu sorgu on iki ay
+    // döndürüyor, Nisan–Aralık aylarında olmayan ciro gösteriyordu.
+    expect(Object.keys(bulunan).sort()).toEqual(['2019-01', '2019-02', '2019-03']);
+    for (const [ay, dogruDeger] of Object.entries(AYLIK)) {
+      expect(bulunan[ay]).toBeCloseTo(dogruDeger, 1);
+    }
+  });
+
+  it('ETL tip düzeltmesi tutarları ve tarihleri bozmadan yazar', async () => {
+    const { transformCsv } = await import('../etl/transform');
+    const sonuc = transformCsv(csv, ['type_sync']);
+    const satirlar = sonuc.csv.trim().split('\n');
+    const basliklar = satirlar[0].split(',');
+    const totalIdx = basliklar.indexOf('Total');
+    const dateIdx = basliklar.indexOf('Date');
+
+    const toplam = satirlar.slice(1)
+      .map((satir) => Number(satir.split(',')[totalIdx]))
+      .reduce((t, v) => t + v, 0);
+    expect(toplam).toBeCloseTo(DOGRU.toplam, 1);
+
+    // Tarihler ISO'ya çevrilir ve Ocak–Mart aralığında kalır.
+    const tarihler = satirlar.slice(1).map((satir) => satir.split(',')[dateIdx]);
+    const aylar = new Set(tarihler.map((t) => t.slice(0, 7)));
+    expect([...aylar].sort()).toEqual(['2019-01', '2019-02', '2019-03']);
+  });
+
+  it('gösterge paneli özeti ve rapor aynı sayıyı verir', async () => {
+    const { buildDatasetSummary } = await import('../ml/pipeline');
+    const ozet = buildDatasetSummary(csv, 'market.csv');
+    // Kullanıcının ekranda gördüğü ile indirdiği raporun aynı olması gerekir;
+    // ölçüldü: bir dönem rapor 187.716.499,64 yazarken gerçek 322.966,75'ti.
+    expect(ozet.totalRevenue).toBeCloseTo(DOGRU.toplam, 1);
+    expect(ozet.rowCount).toBe(DOGRU.satir);
+  });
+});

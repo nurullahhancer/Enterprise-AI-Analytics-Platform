@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
+import * as XLSX from '@e965/xlsx';
 import { Dataset } from '../../lib/db';
 import { combineDatasets, DatasetCompatibilityError } from './combined';
-import { excelBufferToCsv, jsonToCsv } from './normalize';
+import { excelBufferToCsv, jsonToCsv, legacyExcelBufferToCsv } from './normalize';
 import { inferColumnKind, parseCsv, toNumber } from '../ml/parser';
 
 function dataset(id: number, filename: string, fileContent: string): Dataset {
@@ -81,6 +82,33 @@ describe('tabular source normalization', () => {
       ['Kalem', '15', '100'],
       ['Defter', '35', '50']
     ]);
+    expect(normalized.warnings).toEqual([]);
+  });
+
+  it('birden fazla uyumlu Excel sayfasini veri kaybetmeden birlestirir', async () => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet('Ocak').addRows([['Urun', 'Tutar'], ['Kalem', 100], ['Defter', 200]]);
+    workbook.addWorksheet('Subat').addRows([['ürün', 'tutar'], ['Silgi', 50]]);
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+
+    const normalized = await excelBufferToCsv(buffer);
+    expect(normalized.rowCount).toBe(3);
+    expect(parseCsv(normalized.csv)).toEqual([
+      ['Urun', 'Tutar'],
+      ['Kalem', '100'],
+      ['Defter', '200'],
+      ['Silgi', '50']
+    ]);
+    expect(normalized.warnings[0]).toMatch(/2 uyumlu Excel sayfası/);
+  });
+
+  it('kolonlari farkli Excel sayfalarini sessizce atmak yerine aciklar', async () => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet('Satis').addRows([['Urun', 'Tutar'], ['Kalem', 100]]);
+    workbook.addWorksheet('Personel').addRows([['Calisan', 'Maas'], ['Ayse', 50000]]);
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+
+    await expect(excelBufferToCsv(buffer)).rejects.toThrow(/Satis.*Personel.*ayrı XLSX veya CSV/i);
   });
 
   it('rejects files that only pretend to be XLSX archives', async () => {
@@ -99,6 +127,49 @@ describe('tabular source normalization', () => {
       ['value'],
       ["'=2+2"]
     ]);
+  });
+
+  it('converts a real BIFF8 XLS workbook without losing rows or values', () => {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+      ['Personel', 'Departman', 'Maas'],
+      ['Ayşe Yılmaz', 'Finans', 48_500],
+      ['Mehmet Kaya', 'Satış', 52_000]
+    ]), 'Bordro');
+    const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'biff8' });
+
+    const normalized = legacyExcelBufferToCsv(Buffer.from(buffer));
+    expect(normalized).toMatchObject({ rowCount: 2, columnCount: 3 });
+    expect(parseCsv(normalized.csv)).toEqual([
+      ['Personel', 'Departman', 'Maas'],
+      ['Ayşe Yılmaz', 'Finans', '48500'],
+      ['Mehmet Kaya', 'Satış', '52000']
+    ]);
+  });
+
+  it('combines compatible XLS sheets and rejects incompatible sheets', () => {
+    const compatible = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(compatible, XLSX.utils.aoa_to_sheet([['Tarih', 'Tutar'], ['2026-01-01', 100]]), 'Ocak');
+    XLSX.utils.book_append_sheet(compatible, XLSX.utils.aoa_to_sheet([['tarih', 'tutar'], ['2026-02-01', 200]]), 'Subat');
+    const normalized = legacyExcelBufferToCsv(Buffer.from(XLSX.write(compatible, { type: 'buffer', bookType: 'biff8' })));
+    expect(normalized.rowCount).toBe(2);
+    expect(normalized.warnings[0]).toMatch(/2 uyumlu XLS sayfası/);
+
+    const incompatible = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(incompatible, XLSX.utils.aoa_to_sheet([['Tarih', 'Tutar'], ['2026-01-01', 100]]), 'Satis');
+    XLSX.utils.book_append_sheet(incompatible, XLSX.utils.aoa_to_sheet([['Calisan', 'Maas'], ['Ayse', 50_000]]), 'Personel');
+    const incompatibleBuffer = Buffer.from(XLSX.write(incompatible, { type: 'buffer', bookType: 'biff8' }));
+    expect(() => legacyExcelBufferToCsv(incompatibleBuffer)).toThrow(/Satis.*Personel.*ayrı XLS veya CSV/i);
+  });
+
+  it('rejects fake XLS content and neutralizes formula-like XLS text', () => {
+    expect(() => legacyExcelBufferToCsv(Buffer.from('not-an-ole-workbook'))).toThrow(/geçerli bir Excel 97-2003/i);
+
+    const workbook = XLSX.utils.book_new();
+    const sheet = XLSX.utils.aoa_to_sheet([['Ad', 'Deger'], ['riskli', '=2+2']]);
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Formul');
+    const buffer = Buffer.from(XLSX.write(workbook, { type: 'buffer', bookType: 'biff8' }));
+    expect(parseCsv(legacyExcelBufferToCsv(buffer).csv)[1]).toEqual(['riskli', "'=2+2"]);
   });
 
   it('merges compatible schemas case-insensitively and records source lineage', () => {

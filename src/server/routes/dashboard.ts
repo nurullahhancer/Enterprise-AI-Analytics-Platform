@@ -1,9 +1,11 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from '../index';
-import { getCombinedUserDataset } from '../datasets/combined';
+import { getAnalysisScopeState, getCombinedUserDataset } from '../datasets/combined';
 import { getDashboardPreference, saveDashboardPreference } from '../../lib/dashboardPreferencesDb';
 import { getDatasetIntelligence } from '../../lib/datasetIntelligenceDb';
 import { runSpecializedAnalysis } from '../intelligence/specialized';
+import { listManualCostsForDatasets } from '../../lib/manualCostDb';
+import { manualCostFingerprint, mergeManualCostRules } from '../intelligence/costGaps';
 import {
   buildAutomaticInsights,
   buildDataProfile,
@@ -38,6 +40,12 @@ interface ComputedDashboard {
   specializedAnalysis: ReturnType<typeof runSpecializedAnalysis>;
   /** "Gelecek Tahmini" ekranının hedef listesi; sunucu ve ekran aynı kaynağı kullanır. */
   forecastTargets: ReturnType<typeof listForecastTargets>;
+  /**
+   * Para birimi durumu. Veri türü ne olursa olsun gösterilir: finansal
+   * uzman analiz bölümü açılmasa bile kullanıcı, panodaki toplamın neden
+   * boş olduğunu görmelidir.
+   */
+  currency: { currencies: string[]; reportingCurrency: string | null };
 }
 
 // Anahtar içeriğin özetinden türediği için ayrıca "geçersiz kıl" adımı yoktur:
@@ -50,8 +58,10 @@ async function dynamicHandler(req: AuthenticatedRequest, res: Response, next: Ne
   try {
     const dataset = await getCombinedUserDataset(req.organization!.organization_id);
     if (!dataset) {
+      const state = await getAnalysisScopeState(req.organization!.organization_id);
       return res.json({
-        emptyState: 'Veri arttıkça burada içgörüler görünecek. Başlamak için CSV dosyası yükleyin.',
+        emptyState: state.message,
+        scopeReason: state.reason,
         profile: null,
         widgets: [],
         nlp: { hasComments: false, totalComments: 0, topComplaint: null, clusters: [] },
@@ -69,7 +79,18 @@ async function dynamicHandler(req: AuthenticatedRequest, res: Response, next: Ne
     const intelligence = await getDatasetIntelligence(organizationId, String(dataset.anchorDatasetId));
     const primaryType = intelligence?.classification.primaryType || 'generic_tabular';
 
-    const cacheKey = analysisCacheKey(organizationId, dataset.file_content, dataset.filename, primaryType);
+    // Elle girilen maliyetler sonucun bir girdisidir: önbellek anahtarına
+    // katılmazsa kullanıcı maliyeti kaydettikten sonra ekran eski, "marj
+    // hesaplanamadı" sonucunu göstermeye devam eder.
+    const manualCostEntries = await listManualCostsForDatasets(organizationId, dataset.datasetIds);
+    const { rules: manualCosts, conflicts: manualCostConflicts } = mergeManualCostRules(manualCostEntries.values());
+
+    const cacheKey = analysisCacheKey(
+      organizationId,
+      dataset.file_content,
+      dataset.filename,
+      `${primaryType}|${JSON.stringify(intelligence?.semanticMapping.assignments ?? {})}|${manualCostFingerprint(manualCosts)}`
+    );
     let computed = dashboardCache.get(cacheKey);
 
     if (!computed) {
@@ -77,25 +98,61 @@ async function dynamicHandler(req: AuthenticatedRequest, res: Response, next: Ne
       const ml = buildMlInsights(dataset.file_content, dataset.filename);
       const summary = buildDatasetSummary(dataset.file_content, dataset.filename);
       const nlp = extractNlpComplaints(dataset.file_content);
+      const specializedAnalysis = runSpecializedAnalysis(dataset.file_content, primaryType, undefined, { manualCosts }, intelligence?.semanticMapping);
+      const statementSummary = specializedAnalysis.financial?.statementSummary;
+      let widgets = recommendWidgets(profile, ml, summary);
+
+      // Generic tabloda "Toplam Değer/Ciro" gibi iş anlamı uydurulmaz. İş
+      // widget'larının gerçek sözleşmesi intelligence.resultsConfig'tir;
+      // eski pano listesinde generic veri için yalnız profil bırakılır.
+      if (primaryType === 'generic_tabular') {
+        widgets = widgets.filter((widget) => widget.type === 'profile');
+      }
+
+      // Mizan/bilanço gibi bir tabloyu genel sayısal özet, ilk bulduğu
+      // kolondan "Toplam Finansal Hacim" diye sunuyordu. Alan motoru tabloyu
+      // tanıdıysa genel kartları onun kanıtlanmış metrikleriyle değiştiririz.
+      if (statementSummary && !['invoice_or_revenue', 'generic_financial'].includes(statementSummary.kind)) {
+        widgets = statementSummary.metrics
+          .filter((metric) => metric.value !== null)
+          .slice(0, 8)
+          .map((metric, index) => ({
+            id: `financial-statement-${metric.key}`,
+            type: 'kpi' as const,
+            title: metric.label,
+            score: Math.max(0.99 - index * 0.02, 0.8),
+            data: {
+              value: metric.value,
+              helper: metric.sourceColumn
+                ? `${statementSummary.label} · ${metric.sourceColumn}`
+                : statementSummary.label,
+              format: metric.format
+            }
+          }));
+      }
 
       computed = {
         profile,
         template: detectDashboardTemplate(profile),
         ml,
-        widgets: recommendWidgets(profile, ml, summary),
+        widgets,
         nlp,
         biResult: BIEngine.evaluate({
           returnRatePct: summary.returnRate !== null ? summary.returnRate / 100 : undefined,
           churnRatePct: summary.churnRate !== null ? summary.churnRate / 100 : undefined,
-          profitMarginPct: summary.grossMargin ? summary.grossMargin / 100 : undefined,
+          // `grossMargin ? ...` yazılamaz: JavaScript'te 0 falsy olduğu için
+          // gerçek bir %0 marj kurala hiç girmiyordu — en kritik durumda
+          // hiçbir uyarı çıkmıyordu.
+          profitMarginPct: summary.grossMargin !== null ? summary.grossMargin / 100 : undefined,
           nlpTopComplaint: nlp.topComplaint ? {
             topic: nlp.topComplaint.topic,
             count: nlp.topComplaint.count,
             percentage: nlp.topComplaint.percentage
           } : undefined
         }),
-        specializedAnalysis: runSpecializedAnalysis(dataset.file_content, primaryType),
-        forecastTargets: listForecastTargets(dataset.file_content, dataset.filename)
+        specializedAnalysis,
+        forecastTargets: listForecastTargets(dataset.file_content, dataset.filename),
+        currency: { currencies: summary.currencies, reportingCurrency: summary.reportingCurrency }
       };
       dashboardCache.set(cacheKey, computed);
     }
@@ -113,8 +170,15 @@ async function dynamicHandler(req: AuthenticatedRequest, res: Response, next: Ne
       nlp: computed.nlp,
       biResult: computed.biResult,
       intelligence,
+      capabilities: intelligence?.capabilities ?? [],
+      resultsConfig: intelligence?.resultsConfig ?? null,
       specializedAnalysis: computed.specializedAnalysis,
       forecastTargets: computed.forecastTargets,
+      // Aynı ürün için farklı dosyalarda farklı maliyet girilmişse hangisinin
+      // geçerli olduğu bilinemez; o kayıtlar uygulanmadı ve bu söylenmeli.
+      manualCostConflicts,
+      manualCostCount: manualCosts.length,
+      currency: computed.currency,
       preference: await getDashboardPreference(organizationId, req.user!.email)
     });
   } catch (err) {

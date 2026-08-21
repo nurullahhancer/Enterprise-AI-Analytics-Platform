@@ -5,6 +5,33 @@ let activeRequests = 0;
 const requests = new Map<string, { count: number; durationSeconds: number }>();
 const aiUsage = new Map<string, { requests: number; inputTokens: number; outputTokens: number; costMicroUsd: number }>();
 const mlRequests = { total: 0, errors: 0, durationSeconds: 0 };
+const semanticMetrics = {
+  datasets: 0, accepted: 0, reviews: 0, conflicts: 0, mappingDurationSeconds: 0,
+  llmFallbacks: 0, llmDurationSeconds: 0, corrections: 0, unsupportedCapabilities: 0,
+  resultsDurationSeconds: 0
+};
+
+export function recordSemanticAnalysis(input: {
+  accepted: number; reviews: number; conflicts: number; unsupportedCapabilities: number;
+  mappingDurationMs: number; resultsDurationMs: number;
+}): void {
+  semanticMetrics.datasets += 1;
+  semanticMetrics.accepted += input.accepted;
+  semanticMetrics.reviews += input.reviews;
+  semanticMetrics.conflicts += input.conflicts;
+  semanticMetrics.unsupportedCapabilities += input.unsupportedCapabilities;
+  semanticMetrics.mappingDurationSeconds += Math.max(0, input.mappingDurationMs) / 1000;
+  semanticMetrics.resultsDurationSeconds += Math.max(0, input.resultsDurationMs) / 1000;
+}
+
+export function recordSemanticLlmFallback(durationMs: number): void {
+  semanticMetrics.llmFallbacks += 1;
+  semanticMetrics.llmDurationSeconds += Math.max(0, durationMs) / 1000;
+}
+
+export function recordSemanticCorrection(): void {
+  semanticMetrics.corrections += 1;
+}
 
 export function recordAiMetrics(
   provider: string,
@@ -80,6 +107,18 @@ export function renderMetrics(req: Request, res: Response): void {
     '# HELP reai_ml_request_duration_seconds_sum Cumulative ML API latency.',
     '# TYPE reai_ml_request_duration_seconds_sum counter',
     `reai_ml_request_duration_seconds_sum ${mlRequests.durationSeconds.toFixed(6)}`,
+    '# HELP reai_semantic_datasets_total Dataset mappings completed.',
+    '# TYPE reai_semantic_datasets_total counter',
+    `reai_semantic_datasets_total ${semanticMetrics.datasets}`,
+    `reai_semantic_mapping_accepted_total ${semanticMetrics.accepted}`,
+    `reai_semantic_mapping_review_total ${semanticMetrics.reviews}`,
+    `reai_semantic_mapping_conflict_total ${semanticMetrics.conflicts}`,
+    `reai_semantic_mapping_duration_seconds_sum ${semanticMetrics.mappingDurationSeconds.toFixed(6)}`,
+    `reai_semantic_llm_fallback_total ${semanticMetrics.llmFallbacks}`,
+    `reai_semantic_llm_duration_seconds_sum ${semanticMetrics.llmDurationSeconds.toFixed(6)}`,
+    `reai_semantic_user_correction_total ${semanticMetrics.corrections}`,
+    `reai_semantic_unsupported_capability_total ${semanticMetrics.unsupportedCapabilities}`,
+    `reai_results_generation_duration_seconds_sum ${semanticMetrics.resultsDurationSeconds.toFixed(6)}`,
     '# HELP reai_http_requests_total HTTP requests grouped by method and status class.',
     '# TYPE reai_http_requests_total counter',
   ];

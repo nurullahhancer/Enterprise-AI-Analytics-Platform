@@ -7,6 +7,29 @@ const fixturesDir = path.resolve(__dirname, '../__fixtures__');
 const fixture = (name: string) => readFileSync(path.join(fixturesDir, name), 'utf-8');
 
 describe('Financial Specialized Engine — temel hesaplar', () => {
+  it('genel finans hareketindeki amount kolonunu ciro saymadan ozetler', () => {
+    const csv = [
+      'timestamp,amount,transaction_type',
+      '2026-01-01,1000,sale',
+      '2026-01-02,400,purchase',
+      '2026-01-03,250,transfer'
+    ].join('\n');
+    const result = analyzeFinancialDataset(csv);
+
+    expect(result.totalRevenue).toBe(0);
+    expect(result.transactionSummary).toMatchObject({
+      transactionCount: 3,
+      totalProcessedAmount: 1650,
+      inflowAmount: 1000,
+      outflowAmount: 400,
+      netFlow: null,
+      directionCoveragePct: 66.7
+    });
+    expect(result.sourceColumns.transactionAmount).toBe('amount');
+    expect(result.sourceColumns.transactionType).toBe('transaction_type');
+    expect(result.warnings.some((warning) => warning.startsWith('ISLEM_YONU_KISMI'))).toBe(true);
+  });
+
   it('muhasebe.csv icin ciroyu matrahtan, KDV yi orandan hesaplar', () => {
     const result = analyzeFinancialDataset(fixture('muhasebe.csv'));
 
@@ -226,5 +249,108 @@ describe('Finansal motor: ondalık ayracı kolon bütünüyle çözülür', () =
     const sonuc = analyzeFinancialDataset(csv);
     expect(sonuc.totalRevenue).toBeCloseTo(3650.75, 2);
     expect(sonuc.totalCost).toBeCloseTo(1800.25, 2);
+  });
+});
+
+describe('Finansal motor: para birimi karışımı', () => {
+  // Etsy/Amazon'da satan bir işletme: hem TL hem döviz satışı.
+  // 1000 TRY + 1000 USD + 2000 TRY toplamı **anlamlı bir sayı değildir**.
+  const KARISIK = [
+    'belge_tarihi,cari_hesap,matrah,para_birimi',
+    '2026-01-05,Yurtici Musteri,1000,TRY',
+    '2026-01-06,Yurtdisi Musteri,1000,USD',
+    '2026-01-07,Yurtici Musteri,2000,TRY'
+  ].join('\n');
+
+  it('karışık para birimini fark eder ve toplamı uydurmaz', () => {
+    // Ölçüldü: eski sürüm hiçbir uyarı vermeden "4000" diyordu. Kanonik
+    // biçimde `para_birimi` kolonu **vardı** ama motor ona hiç bakmıyordu.
+    const sonuc = analyzeFinancialDataset(KARISIK);
+    expect(sonuc.totalRevenue).toBeNull();
+    expect(sonuc.warnings.some((uyari) => uyari.startsWith('KARISIK_PARA_BIRIMI'))).toBe(true);
+    expect(sonuc.currencies).toEqual(['TRY', 'USD']);
+  });
+
+  it('kur kolonu varsa tek para birimine çevirip toplar', () => {
+    // Kanonik biçimde `kur` alanı var; varsa dönüşüm tahmin değil, veridir.
+    const csv = [
+      'belge_tarihi,matrah,para_birimi,kur',
+      '2026-01-05,1000,TRY,1',
+      '2026-01-06,100,USD,40',
+      '2026-01-07,2000,TRY,1'
+    ].join('\n');
+    const sonuc = analyzeFinancialDataset(csv);
+    // 1000 + (100 x 40) + 2000 = 7000
+    expect(sonuc.totalRevenue).toBeCloseTo(7000, 2);
+    expect(sonuc.warnings.some((uyari) => uyari.startsWith('KUR_ILE_CEVRILDI'))).toBe(true);
+  });
+
+  it('tek para birimi varsa hiçbir şey değişmez', () => {
+    const csv = [
+      'belge_tarihi,matrah,para_birimi',
+      '2026-01-05,1000,TRY',
+      '2026-01-06,2000,TRY'
+    ].join('\n');
+    const sonuc = analyzeFinancialDataset(csv);
+    expect(sonuc.totalRevenue).toBeCloseTo(3000, 2);
+    expect(sonuc.currencies).toEqual(['TRY']);
+    expect(sonuc.warnings.some((uyari) => uyari.startsWith('KARISIK_PARA_BIRIMI'))).toBe(false);
+  });
+
+  it('para birimi kolonu yoksa davranış değişmez', () => {
+    const csv = ['tarih,ciro', '2026-01-05,1000', '2026-01-06,2000'].join('\n');
+    const sonuc = analyzeFinancialDataset(csv);
+    expect(sonuc.totalRevenue).toBeCloseTo(3000, 2);
+    expect(sonuc.currencies).toEqual([]);
+  });
+});
+
+describe('Finansal motor: varsayılmış belge türü', () => {
+  // Kanonik CSV artık türün nereden geldiğini taşıyor. Ciro varsayıma
+  // dayanıyorsa motor bunu söylemeli: dosya aslında bir alış listesiyse
+  // rapor edilen ciro tamamen yanlıştır ve kullanıcı bunu bilmelidir.
+  const VARSAYIM = [
+    'belge_turu,belge_turu_kaynagi,belge_tarihi,cari_hesap,matrah',
+    'satis_faturasi,varsayim,2026-01-05,ABC,10000',
+    'satis_faturasi,varsayim,2026-01-09,XYZ,5000'
+  ].join('\n');
+
+  const KESIN = [
+    'belge_turu,belge_turu_kaynagi,belge_tarihi,cari_hesap,matrah',
+    'satis_faturasi,kolon,2026-01-05,ABC,10000',
+    'satis_faturasi,kolon,2026-01-09,XYZ,5000'
+  ].join('\n');
+
+  it('varsayıma dayanan ciroyu uyarıyla bildirir', () => {
+    const sonuc = analyzeFinancialDataset(VARSAYIM);
+    expect(sonuc.totalRevenue).toBeCloseTo(15000, 2);
+    expect(sonuc.documentTypeCertainty).toBe('assumed');
+    expect(sonuc.warnings.some((u) => u.startsWith('BELGE_TURU_VARSAYIM'))).toBe(true);
+  });
+
+  it('tür veriden okunduysa uyarı üretmez', () => {
+    const sonuc = analyzeFinancialDataset(KESIN);
+    expect(sonuc.documentTypeCertainty).toBe('known');
+    expect(sonuc.warnings.some((u) => u.startsWith('BELGE_TURU_VARSAYIM'))).toBe(false);
+  });
+
+  it('kısmen varsayım olan dosyayı kısmi olarak işaretler', () => {
+    const karisik = [
+      'belge_turu,belge_turu_kaynagi,belge_tarihi,cari_hesap,matrah',
+      'satis_faturasi,kolon,2026-01-05,ABC,10000',
+      'satis_faturasi,varsayim,2026-01-09,XYZ,5000'
+    ].join('\n');
+    const sonuc = analyzeFinancialDataset(karisik);
+    expect(sonuc.documentTypeCertainty).toBe('partial');
+    expect(sonuc.warnings.some((u) => u.startsWith('BELGE_TURU_VARSAYIM'))).toBe(true);
+  });
+
+  it('kaynak kolonu olmayan eski dosyalarda davranış değişmez', () => {
+    // Geriye dönük uyum: bu kolon eklenmeden önce kaydedilmiş veri setleri.
+    const eski = ['tarih,ciro', '2026-01-05,10000', '2026-01-09,5000'].join('\n');
+    const sonuc = analyzeFinancialDataset(eski);
+    expect(sonuc.totalRevenue).toBeCloseTo(15000, 2);
+    expect(sonuc.documentTypeCertainty).toBe('unknown');
+    expect(sonuc.warnings.some((u) => u.startsWith('BELGE_TURU_VARSAYIM'))).toBe(false);
   });
 });

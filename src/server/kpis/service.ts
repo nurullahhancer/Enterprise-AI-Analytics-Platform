@@ -294,7 +294,7 @@ export async function evaluateKpisForOrganization(
       : 'Analiz kapsamındaki veri hazırlanamadı.';
   }
 
-  const items = [];
+  const items: Array<{ kpi: KpiDefinition; evaluation: Awaited<ReturnType<typeof recordKpiEvaluation>>['evaluation'] }> = [];
   for (const definition of definitions) {
     const result = prepared
       ? evaluateKpiDefinition(definition, prepared)

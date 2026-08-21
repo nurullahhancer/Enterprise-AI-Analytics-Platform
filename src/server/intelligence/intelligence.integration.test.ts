@@ -30,6 +30,8 @@ describe('Dataset Intelligence Integration', () => {
 
     expect(result.datasetId).toBe('ds_1');
     expect(result.classification.primaryType).toBe('financial');
+    expect(result.semanticMapping.datasetType).toBe('financial');
+    expect(result.semanticMapping.fields.length).toBeGreaterThan(0);
     expect(result.recommendedAnalyses.length).toBeGreaterThan(0);
     expect(result.quality.score).toBeGreaterThan(0);
   });
@@ -45,16 +47,19 @@ describe('Dataset Intelligence Integration', () => {
     const fetched = await getDatasetIntelligence(orgId, 'ds_satis_99');
     expect(fetched).not.toBeNull();
     expect(fetched?.classification.primaryType).toBe('sales');
+    expect(fetched?.semanticMapping.datasetType).toBe('sales');
 
     // 3. Update Override
     const updated = await updateDatasetIntelligenceOverride(orgId, 'ds_satis_99', 'financial', 'tester@example.com');
     expect(updated).not.toBeNull();
     expect(updated?.classification.primaryType).toBe('financial');
     expect(updated?.classification.source).toBe('user_override');
+    expect(updated?.semanticMapping.datasetType).toBe('financial');
 
     // 4. Verify persist
     const refetched = await getDatasetIntelligence(orgId, 'ds_satis_99');
     expect(refetched?.classification.primaryType).toBe('financial');
     expect(refetched?.classification.source).toBe('user_override');
+    expect(refetched?.semanticMapping.datasetType).toBe('financial');
   });
 });

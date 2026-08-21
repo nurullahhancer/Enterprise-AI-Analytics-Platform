@@ -12,7 +12,7 @@
  * aktarmadan önce ne kaybettiğini görür.
  */
 
-import { parseCsv, normalizeLabel, toNumber, toNumberWithSeparator, inferDecimalSeparator, DecimalSeparator, inferDateOrder, DateOrder, parseDateWithOrder } from '../ml/parser';
+import { parseCsv, normalizeLabel, toNumberWithSeparator, inferDecimalSeparator, DecimalSeparator, inferDateOrder, DateOrder, parseDateWithOrder } from '../ml/parser';
 import {
   CanonicalDocument,
   CanonicalField,
@@ -83,11 +83,11 @@ function canonicalHeader(raw: string): string {
 }
 
 const DOCUMENT_TYPE_PATTERNS: Array<{ type: DocumentType; pattern: RegExp }> = [
-  { type: 'sales_invoice', pattern: /satis|satış|sales|giden_fatura|cikis|çıkış|out(going)?_invoice|gelir/i },
-  { type: 'purchase_invoice', pattern: /alis|alış|purchase|gelen_fatura|giris|giriş|in(coming)?_invoice|tedarik/i },
-  { type: 'expense', pattern: /gider|masraf|expense|harcama/i },
-  { type: 'payment_in', pattern: /tahsilat|collection|payment_in|gelen_odeme|gelen_ödeme/i },
-  { type: 'payment_out', pattern: /odeme|ödeme|payment_out|giden_odeme|giden_ödeme/i }
+  { type: 'sales_invoice', pattern: /satis|satış|sales|sales invoice|customer invoice|accounts receivable|a[\s_-]*r invoice|accrec|giden_fatura|cikis|çıkış|out(going)?_invoice|gelir/i },
+  { type: 'purchase_invoice', pattern: /alis|alış|purchase|purchase invoice|supplier invoice|vendor invoice|vendor bill|accounts payable|a[\s_-]*p invoice|accpay|gelen_fatura|giris|giriş|in(coming)?_invoice|tedarik/i },
+  { type: 'expense', pattern: /gider|masraf|expense|expense claim|expense voucher|gider pusulasi|gider pusulası|harcama/i },
+  { type: 'payment_in', pattern: /tahsilat|tahsil fisi|tahsil fişi|collection|payment_in|customer payment|cash receipt|receipt|gelen_odeme|gelen_ödeme/i },
+  { type: 'payment_out', pattern: /tediye|tediye fisi|tediye fişi|odeme|ödeme|payment_out|supplier payment|vendor payment|cash payment|cash disbursement|giden_odeme|giden_ödeme/i }
 ];
 
 function parseDocumentType(raw: string | undefined): DocumentType | null {
@@ -143,8 +143,8 @@ const DEFAULT_TRANSFORM: Record<CanonicalField, FieldTransform> = {
  * çoğu alan kendiliğinden bulunur; kullanıcı yalnızca kalanı düzeltir.
  */
 const AUTO_PATTERNS: Array<{ field: CanonicalField; patterns: RegExp[] }> = [
-  { field: 'paymentDate', patterns: [/^tahsilat_?tarihi?$/, /^odeme_?tarihi?$/, /^payment_?date$/, /^paid_?at$/] },
-  { field: 'dueDate', patterns: [/^vade_?tarihi?$/, /^vade$/, /^due_?date$/] },
+  { field: 'paymentDate', patterns: [/^tahsilat_?tarihi?$/, /^odeme_?tarihi?$/, /^tediye_?tarihi?$/, /^kapama_?tarihi?$/, /^payment_?date$/, /^settlement_?date$/, /^clearing_?date$/, /^cleared_?date$/, /^receipt_?date$/, /^paid_?date$/, /^paid_?at$/] },
+  { field: 'dueDate', patterns: [/^vade_?tarihi?$/, /^vade$/, /^son_?odeme_?tarihi?$/, /^due_?date$/, /^payment_?due_?date$/, /^maturity_?date$/] },
   // Belge tarihi en sona genel bir kalıpla düşer: vade ve tahsilat tarihleri
   // yukarıda zaten sahiplenildiği için "tarih" içeren kalan kolon belge
   // tarihidir. Programlar bunu "Düzenleme/Tanzim/Kayıt Tarihi" gibi çok farklı
@@ -153,24 +153,26 @@ const AUTO_PATTERNS: Array<{ field: CanonicalField; patterns: RegExp[] }> = [
     field: 'documentDate',
     patterns: [
       /^belge_?tarihi?$/, /^fatura_?tarihi?$/, /^duzenleme_?tarihi?$/, /^tanzim_?tarihi?$/,
-      /^kayit_?tarihi?$/, /^islem_?tarihi?$/, /^evrak_?tarihi?$/, /^fis_?tarihi?$/,
-      /^tarih$/, /^date$/, /^issue_?date$/, /tarih/, /date/
+      /^kayit_?tarihi?$/, /^muhasebe_?tarihi?$/, /^yevmiye_?tarihi?$/, /^deftere_?nakil_?tarihi?$/,
+      /^islem_?tarihi?$/, /^hareket_?tarihi?$/, /^evrak_?tarihi?$/, /^fis_?tarihi?$/,
+      /^tarih$/, /^date$/, /^issue_?date$/, /^invoice_?date$/, /^bill_?date$/, /^posting_?date$/,
+      /^transaction_?date$/, /^entry_?date$/, /^accounting_?date$/, /tarih/, /date/
     ]
   },
-  { field: 'documentNo', patterns: [/^belge_?no(su)?$/, /^fatura_?no(su)?$/, /^evrak_?no(su)?$/, /^invoice_?(no|number)$/, /^document_?no$/] },
-  { field: 'documentType', patterns: [/^belge_?turu$/, /^fatura_?turu$/, /^islem_?turu$/, /^tur$/, /^type$/, /^document_?type$/] },
-  { field: 'counterparty', patterns: [/^cari_?(hesap|unvan|adi|ad)$/, /^musteri(_adi)?$/, /^tedarikci(_adi)?$/, /^unvan$/, /^contact(_name)?$/, /^customer(_name)?$/, /^supplier(_name)?$/] },
-  { field: 'taxNumber', patterns: [/^vergi_?(no|numarasi|kimlik_?no)$/, /^vkn$/, /^tckn$/, /^tax_?(no|number|id)$/] },
-  { field: 'taxRate', patterns: [/^kdv_?orani?$/, /^vergi_?orani?$/, /^tax_?rate$/, /^kdv_?yuzde$/] },
-  { field: 'taxAmount', patterns: [/^kdv_?tutari?$/, /^vergi_?tutari?$/, /^tax_?amount$/, /^kdv$/, /^vat$/] },
-  { field: 'netAmount', patterns: [/^matrah$/, /^kdv_?haric_?(tutar|toplam)$/, /^net_?matrah$/, /^ara_?toplam$/, /^subtotal$/, /^net_?amount$/] },
-  { field: 'grossAmount', patterns: [/^genel_?toplam$/, /^net_?tutar$/, /^toplam_?tutar$/, /^kdv_?dahil_?(tutar|toplam)$/, /^total(_amount)?$/, /^gross_?amount$/, /^tutar$/] },
-  { field: 'accountCode', patterns: [/^hesap_?(kodu|no)$/, /^muhasebe_?kodu$/, /^account_?code$/] },
-  { field: 'category', patterns: [/^kategori$/, /^gider_?kategorisi$/, /^category$/, /^grup$/] },
-  { field: 'costType', patterns: [/^gider_?turu$/, /^maliyet_?turu$/, /^cost_?type$/] },
-  { field: 'currency', patterns: [/^para_?birimi$/, /^doviz(_cinsi)?$/, /^currency$/] },
-  { field: 'exchangeRate', patterns: [/^kur$/, /^doviz_?kuru$/, /^exchange_?rate$/] },
-  { field: 'description', patterns: [/^aciklama$/, /^izahat$/, /^description$/, /^note(s)?$/] }
+  { field: 'documentNo', patterns: [/^belge_?(id|no|numarasi|number)$/, /^fatura_?(id|no|numarasi|number)$/, /^evrak_?(id|no|numarasi|number)$/, /^fis_?(id|no|numarasi|number)$/, /^yevmiye_?(madde_?)?(id|no|numarasi|number)$/, /^hareket_?(id|no|numarasi|number)$/, /^invoice_?(id|no|number)$/, /^bill_?(id|no|number)$/, /^voucher_?(id|no|number)$/, /^external_?document_?(id|no|number)$/, /^accounting_?document(_?number)?$/, /^document_?(id|no|number)$/] },
+  { field: 'documentType', patterns: [/^belge_?turu$/, /^fatura_?turu$/, /^fis_?turu$/, /^hareket_?turu$/, /^kayit_?turu$/, /^islem_?turu$/, /^tur$/, /^type$/, /^document_?type$/, /^transaction_?type$/, /^entry_?type$/, /^voucher_?type$/, /^source_?type$/] },
+  { field: 'counterparty', patterns: [/^cari_?(hesap|unvan|adi|ad|kodu|kod)$/, /^firma_?(adi|unvani|kodu|kod)$/, /^musteri(_adi|_unvani|_kodu|_kod)?$/, /^tedarikci(_adi|_unvani|_kodu|_kod)?$/, /^satici(_adi|_unvani|_kodu|_kod)?$/, /^unvan$/, /^contact(_name|_number)?$/, /^customer(_name|_number|_account)?$/, /^client(_name|_number)?$/, /^supplier(_name|_number|_account)?$/, /^vendor(_name|_number|_account)?$/, /^counterparty(_name|_number)?$/, /^payee$/, /^payer$/] },
+  { field: 'taxNumber', patterns: [/^vergi_?(no|numarasi|kimlik_?no)$/, /^vkn$/, /^tckn$/, /^tax_?(no|number|id|identifier)$/, /^vat_?(no|number|id|registration_?number)$/, /^gst_?(no|number|id)$/] },
+  { field: 'taxRate', patterns: [/^kdv_?orani?$/, /^vergi_?orani?$/, /^tevkifat_?orani?$/, /^stopaj_?orani?$/, /^otv_?orani?$/, /^tax_?rate$/, /^vat_?rate$/, /^sales_?tax_?rate$/, /^gst_?rate$/, /^withholding_?tax_?rate$/, /^tax_?(percent|percentage)$/, /^kdv_?yuzde$/] },
+  { field: 'taxAmount', patterns: [/^kdv_?tutari?$/, /^hesaplanan_?kdv$/, /^indirilecek_?kdv$/, /^vergi_?tutari?$/, /^tevkifat_?tutari?$/, /^stopaj_?tutari?$/, /^tax_?amount$/, /^tax_?total$/, /^total_?tax$/, /^vat$/, /^vat_?amount$/, /^sales_?tax(_?amount)?$/, /^gst(_?amount)?$/, /^withholding_?tax_?amount$/, /^input_?tax$/, /^output_?tax$/, /^kdv$/] },
+  { field: 'netAmount', patterns: [/^matrah$/, /^kdv_?matrahi?$/, /^vergi_?matrahi?$/, /^kdv_?haric_?(tutar|toplam)$/, /^vergiler_?haric_?toplam$/, /^mal_?hizmet_?toplam_?tutari?$/, /^net_?matrah$/, /^ara_?toplam$/, /^sub_?total$/, /^net_?amount$/, /^tax_?base$/, /^taxable_?(amount|value)$/, /^line_?extension_?amount$/, /^amount_?(excluding|before)_?tax$/] },
+  { field: 'grossAmount', patterns: [/^genel_?toplam$/, /^belge_?toplami?$/, /^fatura_?toplami?$/, /^odenecek_?tutar$/, /^net_?tutar$/, /^toplam_?tutar$/, /^kdv_?dahil_?(tutar|toplam)$/, /^vergiler_?dahil_?toplam$/, /^total(_amount)?$/, /^gross_?amount$/, /^invoice_?total$/, /^bill_?total$/, /^payable_?amount$/, /^tax_?inclusive_?amount$/, /^amount_?including_?tax$/, /^tutar$/] },
+  { field: 'accountCode', patterns: [/^hesap_?(kodu|no|numarasi)$/, /^ana_?hesap(_?kodu|_?no|_?numarasi)?$/, /^alt_?hesap(_?kodu|_?no|_?numarasi)?$/, /^yardimci_?hesap(_?kodu|_?no|_?numarasi)?$/, /^muhasebe_?(hesap_?)?kodu$/, /^defteri_?kebir_?hesabi$/, /^account_?(code|no|number)$/, /^main_?account(_?code|_?number)?$/, /^ledger_?account(_?code|_?number)?$/, /^gl_?account(_?code|_?no|_?number)?$/, /^nominal_?code$/] },
+  { field: 'category', patterns: [/^kategori$/, /^gider_?kategorisi$/, /^masraf_?merkezi$/, /^kar_?merkezi$/, /^mali_?boyut$/, /^category$/, /^expense_?category$/, /^account_?category$/, /^cost_?center$/, /^profit_?center$/, /^financial_?dimension$/, /^department_?dimension$/, /^grup$/] },
+  { field: 'costType', patterns: [/^gider_?turu$/, /^maliyet_?turu$/, /^cost_?type$/, /^expense_?type$/, /^cost_?classification$/] },
+  { field: 'currency', patterns: [/^para_?birimi$/, /^doviz(_cinsi|_kodu|_turu)?$/, /^hareket_?para_?birimi$/, /^belge_?para_?birimi$/, /^currency$/, /^currency_?code$/, /^transaction_?currency(_?code)?$/, /^document_?currency(_?code)?$/, /^invoice_?currency$/] },
+  { field: 'exchangeRate', patterns: [/^kur$/, /^kur_?degeri$/, /^doviz_?kuru$/, /^exchange_?rate$/, /^fx_?rate$/, /^conversion_?rate$/, /^currency_?rate$/] },
+  { field: 'description', patterns: [/^aciklama$/, /^islem_?aciklamasi$/, /^hareket_?aciklamasi$/, /^satir_?aciklamasi$/, /^izahat$/, /^description$/, /^transaction_?description$/, /^line_?description$/, /^journal_?line_?description$/, /^account_?entry_?text$/, /^memo$/, /^narrative$/, /^reference$/, /^note(s)?$/] }
 ];
 
 export function autoDetectMapping(headers: string[]): FieldMap {
@@ -245,7 +247,12 @@ function applyRule(
   switch (transform) {
     case 'number':
     case 'percent': {
-      const parsed = rule.constant !== undefined ? toNumber(value) : toNumberWithSeparator(value, separator);
+      // Şablon sabiti kolon verisi değildir; belirsizlik yoktur, bu yüzden
+      // ayraç kararı "unknown" ile geçilir. Kolon değerleri ise kolonun
+      // kendi kararıyla çözülür.
+      const parsed = rule.constant !== undefined
+        ? toNumberWithSeparator(value, 'unknown')
+        : toNumberWithSeparator(value, separator);
       if (parsed === null) {
         pushIssue(context, {
           field,
@@ -489,6 +496,9 @@ export function applyMapping(
 
     documents.push({
       documentType,
+      // Provenance satır bazında saklanır: tür kolonu kısmen doluysa aynı
+      // dosyada hem kesin hem varsayım satır bulunabilir.
+      documentTypeSource: typeFromColumn ? 'column' : (options.defaultDocumentTypeSource ?? 'profile_default'),
       documentNo,
       documentDate,
       dueDate: read('dueDate') as string | null,

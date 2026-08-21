@@ -73,4 +73,19 @@ describe('HR Specialized Engine', () => {
     expect(dept.count).toBe(3);
     expect(dept.avgSalary).toBe(60000);
   });
+
+  it('IBM tarzi MonthlyIncome ve YearsAtCompany kolonlarini dogru okur', () => {
+    const csv = [
+      'EmployeeNumber,Department,MonthlyIncome,PercentSalaryHike,YearsAtCompany,JobSatisfaction',
+      '1,Sales,5993,11,6,4',
+      '2,Research & Development,5130,23,10,2',
+      '3,Research & Development,2090,15,0,3'
+    ].join('\n');
+    const result = analyzeHrDataset(csv);
+
+    expect(result.sourceColumns.salary).toBe('MonthlyIncome');
+    expect(result.sourceColumns.tenure).toBe('YearsAtCompany');
+    expect(result.avgTenureYears).toBe(5.3);
+    expect(result.departmentBreakdown.find((row) => row.department === 'Sales')?.avgSalary).toBe(5993);
+  });
 });

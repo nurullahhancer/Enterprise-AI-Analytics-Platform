@@ -25,13 +25,27 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
+/**
+ * Süreçte açılmış tüm önbellekler. Kullanıcı bir dosyayı sildiğinde o
+ * organizasyona ait hesaplanmış çıktıların bellekte durmaya devam etmemesi
+ * için tek noktadan temizlenirler.
+ */
+const liveCaches = new Set<{ invalidateOrganization(organizationId: string): void }>();
+
+/** Bir organizasyonun tüm önbelleğe alınmış analiz çıktılarını düşürür. */
+export function invalidateOrganizationCaches(organizationId: string): void {
+  for (const cache of liveCaches) cache.invalidateOrganization(organizationId);
+}
+
 export class AnalysisCache<T> {
   private readonly entries = new Map<string, CacheEntry<T>>();
 
   constructor(
     private readonly maxEntries: number = DEFAULT_MAX_ENTRIES,
     private readonly ttlMs: number = DEFAULT_TTL_MS
-  ) {}
+  ) {
+    liveCaches.add(this);
+  }
 
   get(key: string): T | undefined {
     const entry = this.entries.get(key);
