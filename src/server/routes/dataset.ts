@@ -318,6 +318,9 @@ async function getIntelligenceHandler(req: AuthenticatedRequest, res: Response, 
   try {
     const id = String(req.params.id);
     const intelligence = await getDatasetIntelligence(req.organization!.organization_id, id);
+    if (!intelligence) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Veri seti zekâ kaydı bulunamadı.' } });
+    }
     res.json(intelligence);
   } catch (err) {
     next(err);
