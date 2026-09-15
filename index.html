@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#121214" />
+    <!--
+      Gömülü ikon: tarayıcı hiçbir <link rel="icon"> bulamazsa kendiliğinden
+      /favicon.ico ister ve dosya olmadığı için konsola 404 düşer. Kullanıcılar
+      bunu "sistemde hata var" diye okuyor. Veri URI'si ek istek üretmez.
+    -->
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231d4e89'/%3E%3Cpath d='M8 22V10h5.4a4 4 0 0 1 1.2 7.8L18 22h-3.2l-3-4H11v4H8zm3-6.6h2.2a1.6 1.6 0 0 0 0-3.2H11v3.2zM21 22V10h3v12h-3z' fill='white'/%3E%3C/svg%3E"
+    />
+    <link rel="manifest" href="/manifest.json" />
+    <title>ReAi Analytics</title>
+  </head>
+  <body class="selection:bg-indigo-600 selection:text-white dark:selection:bg-indigo-300 dark:selection:text-slate-950">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,61 @@
+# Dependencies
+node_modules/
+
+# Build outputs and caches
+dist/
+server-dist/
+build/
+.next/
+.vite/
+*.tsbuildinfo
+coverage/
+**/bin/
+**/obj/
+android/.gradle/
+android/app/build/
+.android-signing/
+frontend/.next/
+
+# Local environment and secrets
+.env*
+!.env.example
+
+# Local databases and uploaded runtime data
+*.db
+*.sqlite
+*.sqlite3
+backups/
+data/
+secrets/
+
+# Logs and operating system files
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+.pytest_cache/
+.ruff_cache/
+
+# Local working folders
+_sync/
+_to_delete/
+tmp/
+
+# Large binaries and archives
+public/downloads/*.zip
+public/downloads/*.apk
+
+# Python environments and caches
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Test files
+test/
+tests/
+__tests__/
+*.test.*
+*.spec.*

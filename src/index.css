@@ -1,0 +1,415 @@
+@import "tailwindcss";
+
+/* Uygulama temasını cihaz tercihinden değil, App tarafından yönetilen .dark
+   sınıfından al. Böylece açık tema, sistem koyu moddayken de tutarlı kalır. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ── Palet ──────────────────────────────────────────────────────────────────
+   Tailwind'in VARSAYILAN renk olcekleri burada eziliyor.
+
+   NEDEN OLCEK EZILIYOR, BILESENLER DUZENLENMIYOR: bu depoda renk 3.980 sabit
+   yardimci sinifta yasiyor (slate 2272, indigo 437, emerald 339, amber 325,
+   blue 236, rose 156, red 129...). Buna karsilik asagidaki `--accent-color`
+   gibi degiskenler bilesenlerde SIFIR kez kullaniliyordu; yani eski "tasarim
+   sistemi" suslemeydi, tasiyici degildi. Tailwind v4'te `bg-blue-600`
+   `var(--color-blue-600)` olarak derlendigi icin olcegi burada yeniden
+   tanimlamak, 3.980 sinifin tamamini tek dosyadan degistirir. Alternatif,
+   12 ekranda elle 3.980 sinif duzenlemekti; hem riskli hem gereksiz.
+
+   YON: sicak kagit + soguk murekkep.
+   Onceki palet bastan sona Tailwind varsayiliydi (#0f172a = slate-900,
+   #2563eb = blue-600, #f8fafc = slate-50) — yani hicbir renk SECILMEMISTI.
+   Varsayilan slate olcegi bastan sona mavi-gri; kagit ucunu isitip murekkep
+   ucunu notr birakmak, secilmis bir paletin en gorunur isaretidir.
+
+   INDIGO VE BLUE AYNI OLCEGE BAGLANDI: ikisi de ayni isi yapan iki ayri vurgu
+   rengiydi (673 kullanim). Tek vurgu ailesine indirmek hem bu tutarsizligi
+   kapatir hem de "cok renkli sablon" hissini kaldirir; `sky` de ayni olcege
+   bagli. `rose` ile `red` ayni tugla olcegini paylasiyor: ikisi de hata
+   rengiydi ve iki ayri kirmizi tutmanin bir anlami yoktu. */
+@theme {
+  /* ── Tipografi ────────────────────────────────────────────────────────
+     Inter birakildi: her yerde ayni sans ile yazilan bir arayuzun hicbir
+     sesi olmuyordu ve Inter artik ayirt edici degil. Iki role ayrildi:
+     baslikta bir metin serifi, govdede kurumsal veri icin tasarlanmis bir
+     sans. IBM Plex Sans'in tabular rakamlari finans tablolari icin zaten
+     dogru; Newsreader sicak kagit yonunu tasiyan sesi veriyor. */
+  --font-sans: "IBM Plex Sans Variable", "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: "Newsreader Variable", Newsreader, ui-serif, Georgia, Cambria, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", ui-monospace, monospace;
+
+  /* IBM Plex Sans'in en kalini 700. Kod tabaninda `font-black` (900) ve
+     `font-extrabold` (800) 19 yerde geciyordu; olcek ezilmeseydi tarayici
+     sentetik kalinlastirma yapar ve harfler bulanirdi. Ayrica her basligin
+     900 olmasi hiyerarsi degil gurultu uretiyordu. */
+  --font-weight-extrabold: 600;
+  --font-weight-black: 700;
+
+  /* Yaricaplar sikilastirildi (kart 16px → 11px). Yumusak buyuk yaricap
+     sablon hissinin en sessiz tasiyicisi; 636 `rounded-*` kullanimi bu alti
+     token'dan besleniyor. */
+  --radius-sm: 0.1875rem;
+  --radius-md: 0.25rem;
+  --radius-lg: 0.375rem;
+  --radius-xl: 0.5rem;
+  --radius-2xl: 0.6875rem;
+  --radius-3xl: 0.875rem;
+
+  /* Golgeler notr siyah yerine paletin sicak murekkebinden (#1a1a1c)
+     turetildi; sicak kagidin uzerinde soguk gri golge yabanci duruyordu. */
+  --shadow-xs: 0 1px 2px 0 rgb(26 26 28 / 0.05);
+  --shadow-sm: 0 1px 2px 0 rgb(26 26 28 / 0.05), 0 1px 3px 0 rgb(26 26 28 / 0.06);
+  --shadow-md: 0 2px 4px -1px rgb(26 26 28 / 0.06), 0 4px 8px -2px rgb(26 26 28 / 0.07);
+  --shadow-lg: 0 4px 8px -2px rgb(26 26 28 / 0.07), 0 12px 20px -4px rgb(26 26 28 / 0.08);
+
+  /* Notr: sicak kagit → notr koyu. */
+  --color-slate-50: #faf9f7;
+  --color-slate-100: #f2f0ed;
+  --color-slate-200: #e5e2dc;
+  --color-slate-300: #ccc8c1;
+  --color-slate-400: #9d9b96;
+  --color-slate-500: #75736e;
+  --color-slate-600: #565550;
+  --color-slate-700: #3d3d3a;
+  --color-slate-800: #272728;
+  --color-slate-900: #1a1a1c;
+  --color-slate-950: #121214;
+
+  /* Vurgu: murekkep mavisi. Parlak degil; koyu ve doygunlugu dusuk. */
+  --color-blue-50: #eef3f9;
+  --color-blue-100: #dae5f1;
+  --color-blue-200: #b8cde3;
+  --color-blue-300: #8dafd1;
+  --color-blue-400: #5b8fc7;
+  --color-blue-500: #3e70a8;
+  --color-blue-600: #1d4e89;
+  --color-blue-700: #17406f;
+  --color-blue-800: #143354;
+  --color-blue-900: #122b45;
+  --color-blue-950: #0c1b2c;
+
+  --color-indigo-50: #eef3f9;
+  --color-indigo-100: #dae5f1;
+  --color-indigo-200: #b8cde3;
+  --color-indigo-300: #8dafd1;
+  --color-indigo-400: #5b8fc7;
+  --color-indigo-500: #3e70a8;
+  --color-indigo-600: #1d4e89;
+  --color-indigo-700: #17406f;
+  --color-indigo-800: #143354;
+  --color-indigo-900: #122b45;
+  --color-indigo-950: #0c1b2c;
+
+  --color-sky-50: #eef3f9;
+  --color-sky-100: #dae5f1;
+  --color-sky-200: #b8cde3;
+  --color-sky-300: #8dafd1;
+  --color-sky-400: #5b8fc7;
+  --color-sky-500: #3e70a8;
+  --color-sky-600: #1d4e89;
+  --color-sky-700: #17406f;
+  --color-sky-800: #143354;
+  --color-sky-900: #122b45;
+  --color-sky-950: #0c1b2c;
+
+  /* VIOLET DE OLCEGE BAGLANDI: ezilen tek aile violet degildi, yani
+     AnalysisStudio segmentasyon karti ile Dashboard pazaryeri karti (8
+     kullanim) gercek Tailwind morunu basiyordu — sicak kagit + soguk
+     murekkep paletinin disindaki tek renk. Vurgu ailesine baglanmadi,
+     cunku iki kart kategorik olarak ayrisiyor; bunun yerine lacivertle
+     ayni doygunluk ve koyuluk duzeyinde donuk bir erik olcegi verildi. */
+  --color-violet-50: #f8f2f7;
+  --color-violet-100: #f0e3ed;
+  --color-violet-200: #e0c5da;
+  --color-violet-300: #c9a1c0;
+  --color-violet-400: #ac7aa1;
+  --color-violet-500: #8f5682;
+  --color-violet-600: #793468;
+  --color-violet-700: #632b56;
+  --color-violet-800: #4f2445;
+  --color-violet-900: #421f39;
+  --color-violet-950: #2a1325;
+
+  /* Olumlu: canli zumrut yerine agirbasli yesil. */
+  --color-emerald-50: #eef5f0;
+  --color-emerald-100: #d7e8dd;
+  --color-emerald-200: #b0d1bd;
+  --color-emerald-300: #82b498;
+  --color-emerald-400: #559478;
+  --color-emerald-500: #3a7a5c;
+  --color-emerald-600: #2c6149;
+  --color-emerald-700: #244e3b;
+  --color-emerald-800: #1e3f30;
+  --color-emerald-900: #1a3429;
+  --color-emerald-950: #0e1e17;
+
+  --color-green-50: #eef5f0;
+  --color-green-100: #d7e8dd;
+  --color-green-200: #b0d1bd;
+  --color-green-300: #82b498;
+  --color-green-400: #559478;
+  --color-green-500: #3a7a5c;
+  --color-green-600: #2c6149;
+  --color-green-700: #244e3b;
+  --color-green-800: #1e3f30;
+  --color-green-900: #1a3429;
+  --color-green-950: #0e1e17;
+
+  /* Uyari: neon sari yerine topraktan okra. */
+  --color-amber-50: #fbf5e9;
+  --color-amber-100: #f5e8cc;
+  --color-amber-200: #e9d19b;
+  --color-amber-300: #d9b566;
+  --color-amber-400: #c79a3e;
+  --color-amber-500: #b3822b;
+  --color-amber-600: #966823;
+  --color-amber-700: #77521f;
+  --color-amber-800: #5f421e;
+  --color-amber-900: #50381c;
+  --color-amber-950: #2e1f0f;
+
+  --color-yellow-50: #fbf5e9;
+  --color-yellow-100: #f5e8cc;
+  --color-yellow-200: #e9d19b;
+  --color-yellow-300: #d9b566;
+  --color-yellow-400: #c79a3e;
+  --color-yellow-500: #b3822b;
+  --color-yellow-600: #966823;
+  --color-yellow-700: #77521f;
+  --color-yellow-800: #5f421e;
+  --color-yellow-900: #50381c;
+  --color-yellow-950: #2e1f0f;
+
+  /* Hata: parlak kirmizi yerine tugla. */
+  --color-rose-50: #fbf0ef;
+  --color-rose-100: #f5dcd9;
+  --color-rose-200: #e9b8b3;
+  --color-rose-300: #d98d86;
+  --color-rose-400: #c56459;
+  --color-rose-500: #ad4438;
+  --color-rose-600: #92352b;
+  --color-rose-700: #762b23;
+  --color-rose-800: #602420;
+  --color-rose-900: #51201d;
+  --color-rose-950: #2d100e;
+
+  --color-red-50: #fbf0ef;
+  --color-red-100: #f5dcd9;
+  --color-red-200: #e9b8b3;
+  --color-red-300: #d98d86;
+  --color-red-400: #c56459;
+  --color-red-500: #ad4438;
+  --color-red-600: #92352b;
+  --color-red-700: #762b23;
+  --color-red-800: #602420;
+  --color-red-900: #51201d;
+  --color-red-950: #2d100e;
+}
+
+:root {
+  --bg-primary: #faf9f7;
+  --bg-secondary: #ffffff;
+  --bg-card: #ffffff;
+  --text-primary: #1a1a1c;
+  --text-secondary: #565550;
+  --text-muted: #9d9b96;
+  --border-color: rgba(26, 26, 28, 0.12);
+  --accent-color: #1d4e89;
+  --accent-hover: #17406f;
+  --accent-text: #ffffff;
+  --accent-light: rgba(29, 78, 137, 0.07);
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  color-scheme: light;
+}
+
+.dark {
+  --bg-primary: #121214;
+  --bg-secondary: #1a1a1c;
+  --bg-card: #212123;
+  --text-primary: #f2f0ed;
+  --text-secondary: #9d9b96;
+  --text-muted: #75736e;
+  --border-color: rgba(242, 240, 237, 0.1);
+  /* Zemin olarak beyaz metinle 5.1:1 verir; acik ton #5b8fc7 olsaydi 2.8:1'de
+     kalir ve WCAG AA'yi gecemezdi. Acik ton hover'a birakildi. */
+  --accent-color: #3e70a8;
+  --accent-hover: #5b8fc7;
+  --accent-text: #ffffff;
+  --accent-light: rgba(91, 143, 199, 0.12);
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.3s ease, color 0.3s ease;
+}
+
+input,
+select,
+textarea {
+  color: var(--text-primary);
+  color-scheme: inherit;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: color-mix(in srgb, var(--text-secondary) 70%, transparent);
+}
+
+/* Rakamlar sabit genislikte dizilsin: bir finans tablosunda 1.234,56 ile
+   9.876,54 alt alta geldiginde basamaklar hizalanir. Tarayici varsayilani
+   orantili rakamdir ve sutun "yamuk" okunur. Bu, veriyle calisan birinin
+   fark ettigi, sablonlarda bulunmayan ayrintidir. */
+table,
+.tabular-figures {
+  font-variant-numeric: tabular-nums;
+}
+
+.app-viewport {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+}
+
+/* GRID ARKA PLANI KALDIRILDI: 32px'lik iki eksenli cizgi alani, uretilmis
+   arayuzlerin tekrar eden bir imzasi. Grid ancak gercek bir tuval, harita,
+   plan veya olcum yuzeyi varsa is yapar; burasi bir okuma yuzeyiydi. Karakteri
+   artik tipografi tasiyor. `.app-workspace` sinifi App.tsx'te duruyor ama
+   kurali yok; ileride yuzeye ozel bir sey gerekirse kanca hazir. */
+
+button,
+a,
+select,
+input,
+textarea {
+  touch-action: manipulation;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+/* Her butonun elle dokunulmuş gibi hissettirmesi için: hafif bas-tepki ve
+   yumuşak geçiş. Tek tek her buton className'ini elle değiştirmek yerine
+   uygulama genelinde tutarlı bir "canlılık" sağlar. */
+button:not(:disabled) {
+  transition: transform 0.12s ease, box-shadow 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+button:not(:disabled):active {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:not(:disabled):active {
+    transform: none;
+  }
+}
+
+@media (max-width: 767px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in-up {
+  animation: fadeInUp 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* KART TEPKISI: eskiden `translateY(-3px)` + 28px'lik MAVI golge vardi, yani
+   kartlar imlecin altinda havalaniyor ve renkli isik yayiyordu. Kaldirildi.
+   Ciddi bir finans araci havalanmaz; bu efekt urunu sablon gibi gosteriyordu.
+   Yerine tek is yapan bir sinyal kaldi: kenarlik belirginlesir, zemin bir ton
+   kayar. Boylece "bu oge etkilesimli" bilgisi korunur, gosteri kaybolur.
+
+   `floatSubtle`, `pulseGlow`, `shimmer`, `scaleIn` ve `glass-card` silindi:
+   olculdu, hicbir bilesende kullanilmiyorlardi (0 dosya) — olu CSS'ti. */
+/* ── Baslik sesi ──────────────────────────────────────────────────────
+   Bolum basliklari (h1-h3) serife aliniyor. 12 ekranda 79 baslik var; her
+   birinin className'ini elle degistirmek yerine tek kural, cunku bu bir
+   TIPOGRAFIK ROL karari, tek tek bilesen karari degil.
+
+   Yalnizca font ailesi ve aralik belirleniyor; kalinlik utility siniflarina
+   birakildi (sinif secicisi eleman secicisini yener), boylece mevcut
+   hiyerarsi bozulmuyor. h4 ve altina dokunulmadi: onlar kart basligi, yani
+   arayuz metni — govde sansi dogru olan.  */
+h1,
+h2,
+h3 {
+  font-family: var(--font-serif);
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+/* ── Tipografik motifler ──────────────────────────────────────────────
+   12 ekrandaki basliklarin ayni sesi konusmasi icin iki tasiyici sinif.
+   `.display` bolum basliklarini serife alir; `.eyebrow` bir bolumun ne
+   oldugunu baslik boyutu harcamadan soyler. Ikisi de token'lardan besleniyor,
+   yani ileride tipografi degisirse tek yerden doner. */
+.display {
+  font-family: var(--font-serif);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  line-height: 1.45;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.interactive-card {
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.interactive-card:hover {
+  border-color: color-mix(in srgb, var(--text-primary) 22%, transparent);
+  background-color: color-mix(in srgb, var(--text-primary) 3%, var(--bg-card));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

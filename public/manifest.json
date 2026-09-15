@@ -1,0 +1,9 @@
+{
+  "short_name": "ReAi",
+  "name": "ReAi Analytics Platform",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#000000",
+  "background_color": "#000000"
+}
